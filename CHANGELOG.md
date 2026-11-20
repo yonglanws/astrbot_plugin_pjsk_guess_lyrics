@@ -1,5 +1,14 @@
 # 更新日志
 
+### v1.5.2
+- 自动模式状态在早退/异常时也会清理（外层 try/finally）；此前早退会把 auto_sessions 永久留在集合里，该群再也开不了局。
+- _is_bound_qq_sender 改调 self.db.count_qq_bindings（原方法不存在，per_user_replace 下会 AttributeError）。
+- 选项卡片标题含换行时不再整张图失败（PIL textlength 多行 ValueError）；生产日志里的 can't measure length of multiline text 已修。
+- 歌词随机片段起点强制为偶数，「原文/译文」不再整段错位（实测 2000 次 0 错位）；解析时跳过开头的作词/作曲/制作人名单。
+- 多赢家结算只跳过赢家答对那条记录，赢家此前的错误尝试照常计入，与单赢家分支口径一致。
+- 黑名单/超级用户判定补上 event.extra 里的 mzkbot_openid，per_user_replace 下拉黑能生效。
+- 题库原始文件与 derived.json 改为原子写；derived 读不出时先尝试本地离线重建；下载优先 raw.githubusercontent.com。
+
 ### v1.5.1
 - 修复用「@机器人 + 指令」开局时，插件回复后人格 LLM 又对同一条指令回复一遍的问题：所有指令入口统一关闭 AstrBot 默认 LLM 链路（不影响其他插件继续处理同名指令别名）。
 - 同步 `PLUGIN_VERSION` 与 metadata 版本号。

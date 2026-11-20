@@ -27,6 +27,13 @@ from pathlib import Path
 
 import aiohttp
 
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """先写 .tmp 再原子替换，避免进程中断留下半截 JSON。"""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
 try:  # 在 AstrBot 内使用其 logger，脱离 AstrBot（单测）时退回标准 logging
     from astrbot.api import logger
 except ImportError:  # pragma: no cover
@@ -64,6 +71,8 @@ _EXTRA_SOURCES = {
 }
 
 _JSDELIVR_TPL = "https://cdn.jsdelivr.net/gh/{repo}@{branch}/{path}"
+# raw.githubusercontent.com 不占 GitHub API 的匿名配额（60 次/小时/IP），优先用它
+_RAW_GITHUB_TPL = "https://raw.githubusercontent.com/{repo}/{branch}/{path}"
 
 
 class MasterDataService:
@@ -116,7 +125,10 @@ class MasterDataService:
         loaded_any = False
         for server in (SERVER_JP, SERVER_SC):
             if not self._load_derived(server):
-                continue
+                # derived.json 缺失/损坏时先用本地原始文件离线重建；
+                # 旧实现直接 continue，等于永久放弃自愈。
+                if not self._rebuild_from_local(server):
+                    continue
             loaded_any = True
             # 派生规则升级时，用本地缓存的原始文件离线重建
             info = self.meta.setdefault("servers", {}).get(server, {})
@@ -329,15 +341,15 @@ class MasterDataService:
         sdir = self._server_dir(server)
         sdir.mkdir(parents=True, exist_ok=True)
         for name, data in parsed.items():
-            (sdir / name).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            _atomic_write_text(sdir / name, json.dumps(data, ensure_ascii=False))
 
         songs = self._build_derived(parsed)
         if not songs:
             raise RuntimeError(f"{SERVER_LABELS[server]}题库解析结果为空")
 
         self.songs[server] = songs
-        self.derived_path[server].write_text(
-            json.dumps(songs, ensure_ascii=False), encoding="utf-8"
+        _atomic_write_text(
+            self.derived_path[server], json.dumps(songs, ensure_ascii=False)
         )
 
         display_version = data_version or datetime.now().strftime("%Y%m%d")
@@ -380,8 +392,9 @@ class MasterDataService:
         if key == "translation":
             # 结构: {"artist": {...}, "title": {日文原名: 中文译名}, "vocalCaption": {...}}
             self.cn_by_title = dict(data.get("title") or {})
-            (self.music_dir / "translation_music.json").write_text(
-                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+            _atomic_write_text(
+                self.music_dir / "translation_music.json",
+                json.dumps(data, ensure_ascii=False),
             )
         elif key == "alias":
             # 结构: {"generated_at": ..., "musics": [{"music_id": int, "title": str, "aliases": [...]}]}
@@ -396,8 +409,8 @@ class MasterDataService:
                 title = entry.get("title")
                 if title:
                     self.alias_by_title[title] = aliases
-            (self.music_dir / "alias.json").write_text(
-                json.dumps(data, ensure_ascii=False), encoding="utf-8"
+            _atomic_write_text(
+                self.music_dir / "alias.json", json.dumps(data, ensure_ascii=False)
             )
 
         if update_meta:
@@ -455,8 +468,8 @@ class MasterDataService:
 
     def _save_meta(self):
         self.music_dir.mkdir(parents=True, exist_ok=True)
-        self.meta_path.write_text(
-            json.dumps(self.meta, ensure_ascii=False, indent=1), encoding="utf-8"
+        _atomic_write_text(
+            self.meta_path, json.dumps(self.meta, ensure_ascii=False, indent=1)
         )
 
     def _load_derived(self, server: str) -> bool:
@@ -502,6 +515,23 @@ class MasterDataService:
         """
         api_url = f"https://api.github.com/repos/{repo}/contents/{remote_path}?ref={_GITHUB_BRANCH}"
         session = await self._get_session()
+
+        # 0) raw.githubusercontent.com 通道：不消耗 GitHub API 匿名配额
+        raw_url = _RAW_GITHUB_TPL.format(
+            repo=repo, branch=_GITHUB_BRANCH, path=remote_path
+        )
+        try:
+            async with session.get(raw_url) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    return json.loads(data.decode("utf-8")), None
+                logger.warning(
+                    f"[PJSK歌词猜曲] raw.githubusercontent 返回 {resp.status}: {repo}/{remote_path}"
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[PJSK歌词猜曲] raw.githubusercontent 拉取失败({repo}/{remote_path}): {e}")
 
         # 1) base64 通道（同时拿到 blob sha）
         try:

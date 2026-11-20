@@ -27,14 +27,22 @@ try:
     from astrbot.api.event import filter, AstrMessageEvent
     from astrbot.api.star import Context, Star, register, StarTools
     import astrbot.api.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController
+    from astrbot.core.utils.session_waiter import (
+        session_waiter,
+        SessionController,
+        SessionFilter,
+    )
     from astrbot.api import AstrBotConfig
     from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 except ImportError:
     logger.error("Failed to import from astrbot.api, attempting fallback.")
     from astrbot.core.plugin import Plugin as Star, Context, register, filter, AstrMessageEvent
     import astrbot.core.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController
+    from astrbot.core.utils.session_waiter import (
+        session_waiter,
+        SessionController,
+        SessionFilter,
+    )
 
     class StarTools:
         @staticmethod
@@ -67,7 +75,7 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_lyrics"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK歌词猜曲插件"
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.5.2"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_lyrics"
 
 
@@ -499,6 +507,14 @@ class LrcParser:
     """LRC 歌词解析器"""
     
     ENCODINGS = ['utf-8', 'utf-8-sig', 'utf-16', 'shift-jis', 'gbk', 'latin1']
+
+    # 开头的制作名单（作词/作曲/Lyrics/Composer…），不属于歌词，保留会破坏原文/译文的成对顺序
+    _CREDIT_LINE = re.compile(
+        r"^\s*(作词|作詞|作曲|编曲|編曲|制作人|制作|混音|翻译|翻譯|调教|調教|"
+        r"lyrics?|music|composer|arranger|arrangement|vocal|artist|producer|"
+        r"illustrator|movie|mixing)\s*[:：]",
+        re.IGNORECASE,
+    )
     
     @classmethod
     def parse(cls, lrc_path: Path) -> List[str]:
@@ -523,12 +539,18 @@ class LrcParser:
     
     @classmethod
     def _extract_lyrics(cls, content: str) -> List[str]:
-        """从内容中提取歌词"""
+        """从内容中提取歌词（跳过 LRC 标记行与开头段的制作名单）"""
         lyrics = []
+        leading = True
         for line in content.split('\n'):
             line = line.strip()
-            if line and not line.startswith('['):
-                lyrics.append(line)
+            if not line or line.startswith('['):
+                continue
+            if leading and cls._CREDIT_LINE.match(line):
+                # 只跳过开头连续的名单；中间出现的同名行保留，避免打乱成对顺序
+                continue
+            leading = False
+            lyrics.append(line)
         return lyrics
 
 
@@ -664,14 +686,24 @@ class ImageGenerator:
         logger.warning("Using default font")
     
     def _get_text_width(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
-        """获取文本宽度"""
+        """获取文本宽度（多行文本按最宽一行计算）"""
+        if not text:
+            return 0
         try:
             return int(draw.textlength(text, font=font))
         except AttributeError:
             return font.getsize(text)[0]
-    
+        except ValueError:
+            # PIL 无法直接测量多行文本（生产报 "can't measure length of multiline text"），
+            # 退化成按最长一行计算，避免整张选项图失败
+            return max(
+                (int(draw.textlength(line, font=font)) for line in text.splitlines()),
+                default=0,
+            )
+
     def _truncate_text(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> str:
-        """截断文本以适应最大宽度"""
+        """截断文本以适应最大宽度（顺带把换行/连续空白压成单空格）"""
+        text = " ".join(text.split())
         while self._get_text_width(draw, text + "...", font) > max_width and len(text) > 0:
             text = text[:-1]
         return text
@@ -1528,6 +1560,36 @@ class DatabaseManager:
             return cursor.fetchall()
 
 
+class NonAnswerSkipFilter(SessionFilter):
+    """让明显不是答案的消息绕开对局 waiter。
+
+    AstrBot 4.30 的 SessionFilter 只能决定「会话键」：命中 waiter 的事件一定会被
+    stop_event 吞掉，与 handler 里的判断无关。这里给不可能命中的消息换一个独立
+    会话键（会话键 + 发送者），让别的插件的 / 指令和超长文本继续走正常处理。
+    首次调用是 session_waiter 注册自己，必须返回真实会话键。
+    """
+
+    CONTROL_WORDS = {"退出", "退出本局", "仅退出本局", "退出自动模式"}
+    MAX_ANSWER_LEN = 60
+
+    def __init__(self) -> None:
+        self._registered = False
+
+    def filter(self, event: AstrMessageEvent) -> str:
+        base = event.unified_msg_origin
+        if not self._registered:
+            self._registered = True
+            return base
+
+        text = (event.message_str or "").strip()
+        stripped = text[1:].strip() if text.startswith("/") else text
+        if stripped in self.CONTROL_WORDS:
+            return base
+        if len(stripped) > self.MAX_ANSWER_LEN:
+            return f"{base}|skip|{event.get_sender_id()}"
+        return base
+
+
 @register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION, PLUGIN_VERSION, PLUGIN_REPO_URL)
 class GuessLyricsPlugin(Star):
     """PJSK 歌词猜曲插件主类"""
@@ -1791,7 +1853,7 @@ class GuessLyricsPlugin(Star):
                 openid = ""
             if openid:
                 return openid != user_id
-        return self._count_qq_bindings(user_id) > 0
+        return self.db.count_qq_bindings(user_id) > 0
 
     def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
         platform_name = self._get_event_platform_name(event)
@@ -1805,11 +1867,27 @@ class GuessLyricsPlugin(Star):
             return str(resolved_user_id), DEFAULT_PLATFORM_NAME
         return raw_user_id, platform_name
 
+    @staticmethod
+    def _get_event_openid(event: AstrMessageEvent) -> str:
+        """per_user_replace 下官机原始 openid 只存在 event.extra 里。"""
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                return str(getter("mzkbot_openid") or "").strip()
+            except Exception:
+                return ""
+        return ""
+
     def _is_event_user_blacklisted(self, event: AstrMessageEvent, canonical_user_id: Optional[str] = None) -> bool:
-        raw_user_id = str(event.get_sender_id())
-        return self._is_user_blacklisted(raw_user_id) or (
-            canonical_user_id is not None and self._is_user_blacklisted(canonical_user_id)
-        )
+        # per_user_replace 之后 sender 是绑定 QQ，原始 openid 只在 extra 里，
+        # 黑名单里写 openid 时必须一起查，否则拉黑无效。
+        candidate_ids = {str(event.get_sender_id())}
+        if canonical_user_id is not None:
+            candidate_ids.add(str(canonical_user_id))
+        openid = self._get_event_openid(event)
+        if openid:
+            candidate_ids.add(openid)
+        return any(self._is_user_blacklisted(uid) for uid in candidate_ids)
 
     def _ensure_directories(self):
         """确保必要的目录存在"""
@@ -1879,6 +1957,13 @@ class GuessLyricsPlugin(Star):
         if not super_users:
             return False
         return str(user_id) in super_users
+
+    def _is_event_super_user(self, event: AstrMessageEvent) -> bool:
+        """超级用户判定：绑定 QQ、规范化 ID、原始 openid 任一命中即可。"""
+        candidate_ids = {str(event.get_sender_id()), self._get_event_openid(event)}
+        canonical_user_id, _ = self._get_account_identity(event)
+        candidate_ids.add(str(canonical_user_id))
+        return any(cid and self._is_super_user(cid) for cid in candidate_ids)
     
     def _get_cooldown_remaining(self, session_id: str) -> float:
         """获取冷却剩余时间"""
@@ -1959,8 +2044,10 @@ class GuessLyricsPlugin(Star):
             return lyrics
         
         max_start = len(lyrics) - count
-        start_index = random.randint(0, max_start)
-        
+        # 歌词按「原文/译文」成对排列（_lyrics_pairs 从 0 开始两两分组），
+        # 起点必须是偶数，否则图片上会把译文当原文、原文当译文。
+        start_index = random.randrange(0, max_start + 1, 2)
+
         return lyrics[start_index:start_index + count]
     
     async def _run_game_impl(self, event: AstrMessageEvent, auto_mode: bool = False):
@@ -2322,7 +2409,7 @@ class GuessLyricsPlugin(Star):
                             controller.stop()
                 
                 try:
-                    await answer_waiter(event)
+                    await answer_waiter(event, session_filter=NonAnswerSkipFilter())
                 except TimeoutError:
                     game_session.game_ended_by_timeout = True
                 
@@ -2388,11 +2475,17 @@ class GuessLyricsPlugin(Star):
                             )
                         
                         for answer_record in all_answers_history:
-                            if not any(
-                                w['user_id'] == answer_record['user_id']
-                                and w.get('platform_name') == answer_record['platform_name']
-                                for w in winners_list
-                            ):
+                            # 只跳过「赢家那条答对的记录」；赢家之前的错误尝试仍要记，
+                            # 否则多赢家局与单赢家局的 attempts 口径不一致（正确率虚高）。
+                            winner_correct_record = (
+                                answer_record.get('selected_num') == correct_index
+                                and any(
+                                    w['user_id'] == answer_record['user_id']
+                                    and w.get('platform_name') == answer_record['platform_name']
+                                    for w in winners_list
+                                )
+                            )
+                            if not winner_correct_record:
                                 await self._record_game_result(
                                     answer_record['user_id'],
                                     answer_record['user_name'],
@@ -2527,9 +2620,16 @@ class GuessLyricsPlugin(Star):
             self.auto_stop_events[session_id] = asyncio.Event()
         
         yield event.plain_result("🎮 自动歌词猜曲模式已开启！每局结束后将自动开始下一局，发送「退出自动模式」可随时停止。")
-        
-        async for result in self._run_game_impl(event, auto_mode=True):
-            yield result
+
+        try:
+            async for result in self._run_game_impl(event, auto_mode=True):
+                yield result
+        finally:
+            # 无论正常结束、早退还是异常，都必须清掉自动模式状态；
+            # 旧实现只在循环正常结束后清理，早退会把 auto_sessions 永久留在集合里，
+            # 导致该群之后再也不能开局（提示「已有游戏在进行中」）。
+            self.auto_sessions.discard(session_id)
+            self.auto_stop_events.pop(session_id, None)
 
     @_command("退出自动模式", alias={"退出", "/退出自动模式", "/退出"})
     async def quit_auto_mode(self, event: AstrMessageEvent):
@@ -2602,7 +2702,7 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        if not self._is_super_user(event.get_sender_id()):
+        if not self._is_event_super_user(event):
             yield event.plain_result("只有管理员才能使用此命令哦~")
             return
         
