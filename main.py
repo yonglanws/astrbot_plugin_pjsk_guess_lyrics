@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import inspect
 import json
 import random
 import time
@@ -25,14 +27,14 @@ try:
     from astrbot.api.event import filter, AstrMessageEvent
     from astrbot.api.star import Context, Star, register, StarTools
     import astrbot.api.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController, SessionFilter
+    from astrbot.core.utils.session_waiter import session_waiter, SessionController
     from astrbot.api import AstrBotConfig
     from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 except ImportError:
     logger.error("Failed to import from astrbot.api, attempting fallback.")
     from astrbot.core.plugin import Plugin as Star, Context, register, filter, AstrMessageEvent
     import astrbot.core.message_components as Comp
-    from astrbot.core.utils.session_waiter import session_waiter, SessionController, SessionFilter
+    from astrbot.core.utils.session_waiter import session_waiter, SessionController
 
     class StarTools:
         @staticmethod
@@ -48,6 +50,11 @@ try:
 except ImportError:  # 直接以脚本方式加载（单测）时使用绝对导入
     from master_data_service import SERVER_JP, SERVER_SC, MasterDataService
 
+try:
+    from .binding_adapter import BindingAdapter
+except ImportError:  # 直接以脚本方式加载（单测）时使用绝对导入
+    from binding_adapter import BindingAdapter
+
 
 
 try:
@@ -60,8 +67,70 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_lyrics"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK歌词猜曲插件"
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.5.1"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_lyrics"
+
+
+def _suppress_default_llm(event) -> None:
+    """阻止本条消息继续触发 AstrBot 默认的 LLM（人格角色扮演）回复。
+
+    只关闭默认 LLM 链路，不终止事件传播：娱乐插件之间存在同名指令别名
+    （如“退出”“切换国服题库”），其他插件的处理器仍需收到同一条消息。
+    """
+    should_call_llm = getattr(event, "should_call_llm", None)
+    if callable(should_call_llm):
+        # AstrBot 的语义：传入 True 表示禁止默认 LLM 请求
+        # （管线判断条件为 not event.call_llm）。
+        should_call_llm(True)
+    else:
+        # 极老版本没有该 API，退回终止事件传播。
+        event.stop_event()
+
+
+def _command(*args, **kwargs):
+    """注册指令处理器，并在调用时关闭默认 LLM 回复。
+
+    指令消息已经由插件自己回复；若不禁用默认 LLM 链路，AstrBot 在
+    @/唤醒消息上还会再走一遍人格对话，对同一条指令再回复一遍。
+    """
+
+    # 统一补齐带斜杠的别名，覆盖主命令和所有别名（含后续新增指令）。
+    alias = kwargs.get("alias")
+    aliases = {alias} if isinstance(alias, str) else set(alias or ())
+    if args:
+        primary = str(args[0])
+        if primary and not primary.startswith("/"):
+            aliases.add(f"/{primary}")
+    for name in list(aliases):
+        name = str(name)
+        if name and not name.startswith("/"):
+            aliases.add(f"/{name}")
+    if aliases:
+        kwargs["alias"] = aliases
+
+    register_command = filter.command(*args, **kwargs)
+
+    def decorator(func):
+        if inspect.isasyncgenfunction(func):
+
+            @functools.wraps(func)
+            async def asyncgen_wrapper(self, event, *f_args, **f_kwargs):
+                _suppress_default_llm(event)
+                async for item in func(self, event, *f_args, **f_kwargs):
+                    yield item
+
+            return register_command(asyncgen_wrapper)
+
+        @functools.wraps(func)
+        async def coroutine_wrapper(self, event, *f_args, **f_kwargs):
+            _suppress_default_llm(event)
+            return await func(self, event, *f_args, **f_kwargs)
+
+        return register_command(coroutine_wrapper)
+
+    return decorator
+
+
 DEFAULT_PLATFORM_NAME = "aiocqhttp"
 OFFICIAL_PLATFORM_NAME = "qq_official"
 MAX_BINDINGS_PER_QQ = 2
@@ -89,21 +158,6 @@ _LEGACY_TEMPLATE_MARKERS = ("{encoded_at_text}", "mqqapi://")
 
 # 快捷入口：所有 PJSK 娱乐插件的触发指令，Wordle 固定排最后
 
-
-class BindingSessionFilter(SessionFilter):
-    """只接收发起绑定的同一用户在同一会话中的确认消息。"""
-
-    def __init__(self, session_id: str, user_id: str):
-        self.session_id = str(session_id)
-        self.user_id = str(user_id)
-
-    def filter(self, event: AstrMessageEvent) -> str:
-        if (
-            str(event.unified_msg_origin) != self.session_id
-            or str(event.get_sender_id()) != self.user_id
-        ):
-            return ""
-        return f"{event.unified_msg_origin}:{event.get_sender_id()}"
 
 
 @dataclass
@@ -1006,6 +1060,52 @@ class ImageGenerator:
             return font.getsize(text)[1]
 
 
+def _ensure_user_stats_composite_key(cursor):
+    """把旧库的 user_id 单主键升级为 (user_id, platform_name)。"""
+    columns = cursor.execute("PRAGMA table_info(user_stats)").fetchall()
+    pk_columns = [
+        str(column[1])
+        for column in sorted(columns, key=lambda column: int(column[5] or 0))
+        if int(column[5] or 0) > 0
+    ]
+    if pk_columns == ["user_id", "platform_name"]:
+        return
+
+    cursor.execute("DROP TABLE IF EXISTS user_stats_new")
+    cursor.execute(
+        """
+        CREATE TABLE user_stats_new (
+            user_id TEXT NOT NULL,
+            user_name TEXT,
+            custom_name TEXT,
+            score INTEGER DEFAULT 0,
+            attempts INTEGER DEFAULT 0,
+            correct_attempts INTEGER DEFAULT 0,
+            last_play_date TEXT,
+            daily_plays INTEGER DEFAULT 0,
+            platform_name TEXT NOT NULL DEFAULT 'aiocqhttp',
+            PRIMARY KEY (user_id, platform_name)
+        )
+        """
+    )
+    cursor.execute(
+        """
+        INSERT INTO user_stats_new (
+            user_id, user_name, custom_name, score, attempts, correct_attempts,
+            last_play_date, daily_plays, platform_name
+        )
+        SELECT
+            user_id, user_name, custom_name, score, attempts, correct_attempts,
+            last_play_date, daily_plays,
+            COALESCE(NULLIF(platform_name, ''), 'aiocqhttp')
+        FROM user_stats
+        """
+    )
+    cursor.execute("DROP TABLE user_stats")
+    cursor.execute("ALTER TABLE user_stats_new RENAME TO user_stats")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_score ON user_stats(score DESC)")
+
+
 class DatabaseManager:
     """数据库管理器"""
     
@@ -1059,6 +1159,7 @@ class DatabaseManager:
                         "UPDATE user_stats SET platform_name = ? WHERE user_id = ?",
                         (OFFICIAL_PLATFORM_NAME, legacy_user_id),
                     )
+            _ensure_user_stats_composite_key(cursor)
             conn.commit()
     
     @contextmanager
@@ -1096,7 +1197,12 @@ class DatabaseManager:
             ).fetchone()
         return int(row[0]) if row else 0
 
-    def bind_official_account(self, official_user_id: str, qq_user_id: str) -> bool:
+    def bind_official_account(
+        self,
+        official_user_id: str,
+        qq_user_id: str,
+        force: bool = False,
+    ) -> bool:
         """合并官方机器人账号在本插件内的历史数据并记录绑定关系。"""
         source_id = str(official_user_id).strip()
         target_id = str(qq_user_id).strip()
@@ -1118,7 +1224,7 @@ class DatabaseManager:
                     "WHERE official_platform = ? AND qq_user_id = ?",
                     (OFFICIAL_PLATFORM_NAME, target_id),
                 ).fetchone()
-                if int(bound_count[0] or 0) >= MAX_BINDINGS_PER_QQ:
+                if not force and int(bound_count[0] or 0) >= MAX_BINDINGS_PER_QQ:
                     conn.rollback()
                     return False
 
@@ -1259,7 +1365,7 @@ class DatabaseManager:
             cursor.execute(
                 """INSERT INTO user_stats (user_id, user_name, platform_name, score, attempts, correct_attempts, last_play_date)
                    VALUES (?, ?, ?, ?, 1, ?, ?)
-                   ON CONFLICT(user_id) DO UPDATE SET
+                   ON CONFLICT(user_id, platform_name) DO UPDATE SET
                        score = score + excluded.score,
                        attempts = attempts + 1,
                        correct_attempts = correct_attempts + excluded.correct_attempts,
@@ -1281,25 +1387,22 @@ class DatabaseManager:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT last_play_date, daily_plays FROM user_stats "
-                "WHERE user_id = ? AND platform_name = ?",
-                (user_id, platform_name),
+                """
+                INSERT INTO user_stats (
+                    user_id, user_name, platform_name, last_play_date, daily_plays
+                )
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    daily_plays = CASE
+                        WHEN user_stats.last_play_date = excluded.last_play_date
+                        THEN COALESCE(user_stats.daily_plays, 0) + 1
+                        ELSE 1
+                    END,
+                    last_play_date = excluded.last_play_date
+                """,
+                (user_id, user_name, platform_name, today),
             )
-            user_data = cursor.fetchone()
-            
-            if user_data:
-                last_play_date, daily_plays = user_data
-                new_daily_plays = daily_plays + 1 if last_play_date == today else 1
-                cursor.execute(
-                    "UPDATE user_stats SET user_name = ?, platform_name = ?, last_play_date = ?, daily_plays = ? "
-                    "WHERE user_id = ? AND platform_name = ?",
-                    (user_name, platform_name, today, new_daily_plays, user_id, platform_name)
-                )
-            else:
-                cursor.execute(
-                    "INSERT INTO user_stats (user_id, user_name, platform_name, last_play_date, daily_plays) VALUES (?, ?, ?, ?, ?)",
-                    (user_id, user_name, platform_name, today, 1)
-                )
             conn.commit()
     
     def update_user_score(
@@ -1315,26 +1418,28 @@ class DatabaseManager:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT score, attempts, correct_attempts FROM user_stats "
-                "WHERE user_id = ? AND platform_name = ?",
-                (user_id, platform_name),
+                """
+                INSERT INTO user_stats (
+                    user_id, user_name, platform_name, score, attempts,
+                    correct_attempts, last_play_date, daily_plays
+                )
+                VALUES (?, ?, ?, ?, 1, ?, ?, 0)
+                ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                    score = COALESCE(user_stats.score, 0) + excluded.score,
+                    attempts = COALESCE(user_stats.attempts, 0) + 1,
+                    correct_attempts = COALESCE(user_stats.correct_attempts, 0)
+                        + excluded.correct_attempts,
+                    user_name = excluded.user_name
+                """,
+                (
+                    user_id,
+                    user_name,
+                    platform_name,
+                    score,
+                    1 if correct else 0,
+                    today,
+                ),
             )
-            user_data = cursor.fetchone()
-            
-            if user_data:
-                new_score = user_data[0] + score
-                new_attempts = user_data[1] + 1
-                new_correct = user_data[2] + (1 if correct else 0)
-                cursor.execute(
-                    "UPDATE user_stats SET score = ?, attempts = ?, correct_attempts = ?, user_name = ?, platform_name = ? "
-                    "WHERE user_id = ? AND platform_name = ?",
-                    (new_score, new_attempts, new_correct, user_name, platform_name, user_id, platform_name)
-                )
-            else:
-                cursor.execute(
-                    "INSERT INTO user_stats (user_id, user_name, platform_name, score, attempts, correct_attempts, last_play_date, daily_plays) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, user_name, platform_name, score, 1, 1 if correct else 0, today, 0)
-                )
             conn.commit()
     
     def can_play_today(
@@ -1385,7 +1490,16 @@ class DatabaseManager:
                     )
                 else:
                     cursor.execute(
-                    "INSERT INTO user_stats (user_id, user_name, custom_name, platform_name, score, attempts, correct_attempts, last_play_date, daily_plays) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        """
+                        INSERT INTO user_stats (
+                            user_id, user_name, custom_name, platform_name,
+                            score, attempts, correct_attempts, last_play_date, daily_plays
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                            user_name = excluded.user_name,
+                            custom_name = excluded.custom_name
+                        """,
                         (user_id, user_name, custom_name, platform_name, 0, 0, 0, today, 0)
                     )
             elif exists:
@@ -1477,6 +1591,9 @@ class GuessLyricsPlugin(Star):
         self._master_task = self._track_task(asyncio.create_task(self._start_master_data()))
 
         logger.info(f"PJSK Guess Lyrics Plugin initialized (v{PLUGIN_VERSION})")
+
+        # 中央 QQ 官方机器人绑定适配器（绑定结果扇出 / 旧命令委托）
+        self.binding_adapter = BindingAdapter(self)
 
     # --- 题库服务器与 master 数据同步 ---
 
@@ -1618,7 +1735,7 @@ class GuessLyricsPlugin(Star):
             self_id = self._get_official_connect_id(event)
             if self_id:
                 lines.append(self._build_connect_link(connect_switch_cmd, self_id))
-                account_links = ["歌词猜曲绑定QQ", "歌词猜曲个人分数", "歌词猜曲排行榜", "歌词猜曲解绑QQ"]
+                account_links = ["歌词猜曲个人分数", "歌词猜曲排行榜"]
                 lines.append(
                     "  ".join(self._build_connect_link(name, self_id) for name in account_links)
                 )
@@ -1664,9 +1781,25 @@ class GuessLyricsPlugin(Star):
     def _is_qq_official_event(self, event: AstrMessageEvent) -> bool:
         return self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
 
+    def _is_bound_qq_sender(self, event: AstrMessageEvent, user_id: str) -> bool:
+        """判断官机事件是否已被中央绑定插件替换为绑定 QQ。"""
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                openid = str(getter("mzkbot_openid") or "").strip()
+            except Exception:
+                openid = ""
+            if openid:
+                return openid != user_id
+        return self._count_qq_bindings(user_id) > 0
+
     def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
         platform_name = self._get_event_platform_name(event)
         raw_user_id = str(event.get_sender_id())
+        if platform_name == OFFICIAL_PLATFORM_NAME and self._is_bound_qq_sender(
+            event, raw_user_id
+        ):
+            return raw_user_id, DEFAULT_PLATFORM_NAME
         resolved_user_id = self.db.resolve_user_id(platform_name, raw_user_id)
         if resolved_user_id != raw_user_id:
             return str(resolved_user_id), DEFAULT_PLATFORM_NAME
@@ -1678,16 +1811,6 @@ class GuessLyricsPlugin(Star):
             canonical_user_id is not None and self._is_user_blacklisted(canonical_user_id)
         )
 
-    @staticmethod
-    def _build_binding_confirmation_message(qq_user_id: str, bound_count: int = 0) -> str:
-        lines = [f"你确认将账号绑定至  {qq_user_id} ？官方机作答的分数将迁移至该账号。"]
-        if bound_count == 1:
-            lines.append(
-                "你已经绑定过一个官机了，你只能绑定两个官机，请确认你是否要绑定此账号。"
-            )
-        lines.append("发送“确认”将开始绑定。发送“取消”将取消绑定。")
-        return "\n".join(lines)
-    
     def _ensure_directories(self):
         """确保必要的目录存在"""
         os.makedirs(self.lyrics_dir, exist_ok=True)
@@ -2102,6 +2225,9 @@ class GuessLyricsPlugin(Star):
                     if self._is_event_user_blacklisted(answer_event, answer_user_id):
                         return
                     answer_text = answer_event.message_str.strip()
+                    if answer_text.startswith("/"):
+                        # 兼容 "/" 前缀指令别名（如 /退出）
+                        answer_text = answer_text[1:].strip()
 
                     # 仅退出本局：支持「仅退出本局」、「退出本局」；若非自动模式，发送「退出」也视为退出本局
                     if answer_text in ["仅退出本局", "退出本局"] or (answer_text == "退出" and session_id not in self.auto_sessions):
@@ -2366,13 +2492,13 @@ class GuessLyricsPlugin(Star):
             self.auto_stop_events.pop(session_id, None)
         self.session_locks.pop(session_id, None)
 
-    @filter.command("歌词猜曲", alias={"pjsk歌词猜曲", "猜歌词", "歌词识曲", "歌词猜歌"})
+    @_command("歌词猜曲", alias={"pjsk歌词猜曲", "猜歌词", "歌词识曲", "歌词猜歌", "/歌词猜曲", "/pjsk歌词猜曲", "/猜歌词", "/歌词识曲", "/歌词猜歌"})
     async def start_guess_lyrics(self, event: AstrMessageEvent):
         """开始歌词猜曲游戏"""
         async for result in self._run_game_impl(event, auto_mode=False):
             yield result
     
-    @filter.command("自动歌词猜曲", alias={"pjsk自动歌词猜曲", "自动猜歌词"})
+    @_command("自动歌词猜曲", alias={"pjsk自动歌词猜曲", "自动猜歌词", "/自动歌词猜曲", "/pjsk自动歌词猜曲", "/自动猜歌词"})
     async def start_auto_guess_lyrics(self, event: AstrMessageEvent):
         """开始自动歌词猜曲模式"""
         if not self.data_initialized:
@@ -2405,7 +2531,7 @@ class GuessLyricsPlugin(Star):
         async for result in self._run_game_impl(event, auto_mode=True):
             yield result
 
-    @filter.command("退出自动模式", alias={"退出"})
+    @_command("退出自动模式", alias={"退出", "/退出自动模式", "/退出"})
     async def quit_auto_mode(self, event: AstrMessageEvent):
         """退出自动歌词猜曲模式（本局进行中时由对局等待器处理）"""
         session_id = event.unified_msg_origin
@@ -2417,176 +2543,17 @@ class GuessLyricsPlugin(Star):
             self.auto_stop_events[session_id].set()
         yield event.plain_result("已退出自动歌词猜曲模式。")
     
-    @filter.command("歌词猜曲切换国服题库", alias={"歌词猜曲切换国服"})
+    @_command("歌词猜曲切换国服题库", alias={"歌词猜曲切换国服", "/歌词猜曲切换国服题库", "/歌词猜曲切换国服"})
     async def switch_to_sc(self, event: AstrMessageEvent):
         """切换为国服题库。"""
         await self._switch_server(event, SERVER_SC)
 
-    @filter.command("歌词猜曲切换日服题库", alias={"歌词猜曲切换日服"})
+    @_command("歌词猜曲切换日服题库", alias={"歌词猜曲切换日服", "/歌词猜曲切换日服题库", "/歌词猜曲切换日服"})
     async def switch_to_jp(self, event: AstrMessageEvent):
         """切换为日服题库。"""
         await self._switch_server(event, SERVER_JP)
 
-    @filter.command(
-        "歌词猜曲绑定",
-        alias={
-            "pjsk歌词猜曲绑定",
-            "歌词猜曲绑定QQ",
-            "歌词猜曲绑定qq",
-            "pjsk歌词猜曲绑定QQ",
-            "pjsk歌词猜曲绑定qq",
-            "猜歌词绑定",
-            "猜歌词绑定QQ",
-            "猜歌词绑定qq",
-            "歌词识曲绑定",
-            "歌词识曲绑定QQ",
-            "歌词识曲绑定qq",
-            "歌词猜歌绑定",
-            "歌词猜歌绑定QQ",
-            "歌词猜歌绑定qq",
-            "歌词绑定",
-            "歌词绑定QQ",
-            "歌词绑定qq",
-        },
-    )
-    async def bind_lyrics_account(self, event: AstrMessageEvent):
-        """QQ 官方机器人账号绑定到普通 QQ 账号。"""
-        if not self._is_qq_official_event(event):
-            yield event.plain_result("此绑定功能仅支持 QQ 官方机器人使用。")
-            return
-
-        parts = event.message_str.strip().split(maxsplit=1)
-        qq_user_id = parts[1].strip() if len(parts) > 1 else ""
-        if not re.fullmatch(r"\d{5,12}", qq_user_id):
-            yield event.plain_result("请按“歌词猜曲绑定 QQ号”的格式输入，例如：歌词猜曲绑定 21555762216。")
-            return
-
-        official_user_id = str(event.get_sender_id())
-        current_user_id = self.db.resolve_user_id(OFFICIAL_PLATFORM_NAME, official_user_id)
-        if str(current_user_id) != official_user_id:
-            yield event.plain_result(f"当前官方机器人账号已经绑定至 QQ号 {current_user_id}。")
-            return
-
-        bound_count = self.db.count_qq_bindings(qq_user_id)
-        if bound_count >= MAX_BINDINGS_PER_QQ:
-            yield event.plain_result("绑定失败：该QQ号已绑定两个官机账号，无法继续绑定。")
-            return
-
-        yield event.plain_result(self._build_binding_confirmation_message(qq_user_id, bound_count))
-        decision = None
-
-        @session_waiter(timeout=60)
-        async def binding_waiter(controller: SessionController, answer_event: AstrMessageEvent):
-            nonlocal decision
-            answer_text = answer_event.message_str.strip()
-            if answer_text == "确认":
-                decision = "confirm"
-                controller.stop()
-            elif answer_text == "取消":
-                decision = "cancel"
-                controller.stop()
-
-        try:
-            await binding_waiter(
-                event,
-                session_filter=BindingSessionFilter(event.unified_msg_origin, official_user_id),
-            )
-        except TimeoutError:
-            yield event.plain_result("绑定确认已超时，绑定操作已取消。")
-            return
-
-        if decision == "cancel":
-            yield event.plain_result("已取消绑定。")
-            return
-        if decision != "confirm":
-            yield event.plain_result("未收到有效的绑定确认，绑定操作已取消。")
-            return
-
-        bound = await asyncio.to_thread(
-            self.db.bind_official_account,
-            official_user_id,
-            qq_user_id,
-        )
-        if bound:
-            yield event.plain_result(f"绑定成功！官方机的历史分数已迁移至 QQ号 {qq_user_id}。")
-        else:
-            yield event.plain_result("绑定失败：该官方账号可能已绑定，请稍后重试。")
-
-    @filter.command(
-        "歌词猜曲解绑",
-        alias={
-            "pjsk歌词猜曲解绑",
-            "歌词猜曲解绑QQ",
-            "歌词猜曲解绑qq",
-            "pjsk歌词猜曲解绑QQ",
-            "pjsk歌词猜曲解绑qq",
-            "猜歌词解绑",
-            "猜歌词解绑QQ",
-            "猜歌词解绑qq",
-            "歌词识曲解绑",
-            "歌词识曲解绑QQ",
-            "歌词识曲解绑qq",
-            "歌词猜歌解绑",
-            "歌词猜歌解绑QQ",
-            "歌词猜歌解绑qq",
-            "歌词解绑",
-            "歌词解绑QQ",
-            "歌词解绑qq",
-        },
-    )
-    async def unbind_lyrics_account(self, event: AstrMessageEvent):
-        """解除 QQ 官方机器人账号与普通 QQ 账号的绑定。"""
-        if not self._is_qq_official_event(event):
-            yield event.plain_result("此解绑功能仅支持 QQ 官方机器人使用。")
-            return
-
-        official_user_id = str(event.get_sender_id())
-        current_user_id = self.db.resolve_user_id(OFFICIAL_PLATFORM_NAME, official_user_id)
-        if str(current_user_id) == official_user_id:
-            yield event.plain_result("当前官方机器人账号尚未绑定QQ号。")
-            return
-
-        yield event.plain_result(
-            f"你确认解除该官方机器人账号与 QQ号 {current_user_id} 的绑定？"
-            "已迁移的历史分数不会退回，绑定名额将释放。\n"
-            "发送“确认”将开始解绑。发送“取消”将取消解绑。"
-        )
-        decision = None
-
-        @session_waiter(timeout=60)
-        async def unbinding_waiter(controller: SessionController, answer_event: AstrMessageEvent):
-            nonlocal decision
-            answer_text = answer_event.message_str.strip()
-            if answer_text == "确认":
-                decision = "confirm"
-                controller.stop()
-            elif answer_text == "取消":
-                decision = "cancel"
-                controller.stop()
-
-        try:
-            await unbinding_waiter(
-                event,
-                session_filter=BindingSessionFilter(event.unified_msg_origin, official_user_id),
-            )
-        except TimeoutError:
-            yield event.plain_result("解绑确认已超时，解绑操作已取消。")
-            return
-
-        if decision == "cancel":
-            yield event.plain_result("已取消解绑。")
-            return
-        if decision != "confirm":
-            yield event.plain_result("未收到有效的解绑确认，解绑操作已取消。")
-            return
-
-        unbound = await asyncio.to_thread(self.db.unbind_official_account, official_user_id)
-        if unbound:
-            yield event.plain_result(f"解绑成功，该官方机器人账号已解除与 QQ号 {current_user_id} 的绑定。")
-        else:
-            yield event.plain_result("解绑失败，请稍后重试。")
-
-    @filter.command("歌词猜曲帮助")
+    @_command("歌词猜曲帮助", alias={"/歌词猜曲帮助"})
     async def show_help(self, event: AstrMessageEvent):
         """显示帮助信息"""
         if not self._is_group_allowed(event):
@@ -2607,8 +2574,7 @@ class GuessLyricsPlugin(Star):
             "歌词猜曲切换日服题库/歌词猜曲切换国服题库 - 切换题库服务器（下一局生效）\n"
             "歌词猜曲分数 - 查看自己的游戏数据统计\n"
             "歌词猜曲排行榜 - 查看总分排行榜\n"
-            "歌词猜曲绑定 QQ号 - QQ官方机器人绑定到你的QQ号，需发送“确认”（每个QQ号最多绑定两个官机）\n"
-            "歌词猜曲解绑 - 解除官方机与QQ号的绑定，需发送“确认”\n"
+            "绑定/解绑请使用中央命令：/绑定QQ 你的QQ号、/验证QQ 6位验证码、/解绑QQ。\n"
             "歌词猜曲自定义名称 [名称] - 设置你的个性化ID（不带参数可清除）\n\n"
             "【当前配置】\n"
             f"• 每位玩家每轮可作答: {max_attempts_per_player} 次\n"
@@ -2627,7 +2593,7 @@ class GuessLyricsPlugin(Star):
         )
         yield event.plain_result(help_text)
     
-    @filter.command("刷新本地数据", alias={"重载本地数据", "刷新数据"})
+    @_command("刷新本地数据", alias={"重载本地数据", "刷新数据", "/刷新本地数据", "/重载本地数据", "/刷新数据"})
     async def reload_local_data(self, event: AstrMessageEvent):
         """刷新本地数据"""
         if not self._is_group_allowed(event):
@@ -2664,7 +2630,7 @@ class GuessLyricsPlugin(Star):
             logger.error(f"Failed to reload data: {e}")
             yield event.plain_result(f"刷新失败: {e}")
     
-    @filter.command("歌词猜曲分数", alias={"pjsk歌词猜曲分数", "猜歌词分数", "歌词猜曲查分", "歌词猜曲个人分数"})
+    @_command("歌词猜曲分数", alias={"pjsk歌词猜曲分数", "猜歌词分数", "歌词猜曲查分", "歌词猜曲个人分数", "/歌词猜曲分数", "/pjsk歌词猜曲分数", "/猜歌词分数", "/歌词猜曲查分", "/歌词猜曲个人分数"})
     async def show_user_score(self, event: AstrMessageEvent):
         """显示用户分数"""
         if not self._is_group_allowed(event):
@@ -2684,10 +2650,10 @@ class GuessLyricsPlugin(Star):
         identity_lines = [
             f"🌐 平台: {platform_display_name}",
         ]
-        if raw_platform_name == OFFICIAL_PLATFORM_NAME and user_id == raw_user_id:
+        if platform_name == OFFICIAL_PLATFORM_NAME and user_id == raw_user_id:
             identity_lines.extend([
                 "当前官方机器人账号尚未绑定QQ号。",
-                "如需将官方机分数迁移到普通QQ账号，请发送：歌词猜曲绑定 QQ号",
+                "请先发送 /绑定QQ 你的QQ号，完成邮箱验证后再使用。",
             ])
         elif user_id != raw_user_id:
             identity_lines.append(f"🔗 统计账号: {user_id}")
@@ -2729,7 +2695,7 @@ class GuessLyricsPlugin(Star):
         
         yield event.plain_result(stats_text)
     
-    @filter.command("歌词猜曲排行榜", alias={"歌词猜曲排行", "pjsk歌词猜曲排行榜"})
+    @_command("歌词猜曲排行榜", alias={"歌词猜曲排行", "pjsk歌词猜曲排行榜", "/歌词猜曲排行榜", "/歌词猜曲排行", "/pjsk歌词猜曲排行榜"})
     async def show_ranking(self, event: AstrMessageEvent):
         """显示排行榜"""
         if not self._is_group_allowed(event):
@@ -2761,7 +2727,7 @@ class GuessLyricsPlugin(Star):
             logger.error(f"Failed to render ranking: {e}")
             yield event.plain_result("生成排行榜图片时出错。")
     
-    @filter.command("歌词猜曲自定义名称", alias={"歌词猜曲昵称", "歌词猜曲名称", "歌词猜曲起名"})
+    @_command("歌词猜曲自定义名称", alias={"歌词猜曲昵称", "歌词猜曲名称", "歌词猜曲起名", "/歌词猜曲自定义名称", "/歌词猜曲昵称", "/歌词猜曲名称", "/歌词猜曲起名"})
     async def set_custom_name(self, event: AstrMessageEvent):
         """设置自定义名称"""
         if not self._is_group_allowed(event):
