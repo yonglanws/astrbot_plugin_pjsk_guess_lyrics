@@ -75,7 +75,7 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_lyrics"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK歌词猜曲插件"
-PLUGIN_VERSION = "1.5.2"
+PLUGIN_VERSION = "1.5.3"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_lyrics"
 
 
@@ -141,6 +141,9 @@ def _command(*args, **kwargs):
 
 DEFAULT_PLATFORM_NAME = "aiocqhttp"
 OFFICIAL_PLATFORM_NAME = "qq_official"
+# 中央绑定插件同时接受 WebSocket / Webhook 两种官方适配器；插件内部统一
+# 归一到 qq_official，避免同一个人在两种接入方式下被拆成两份数据。
+OFFICIAL_PLATFORM_NAMES = frozenset({OFFICIAL_PLATFORM_NAME, "qq_official_webhook"})
 MAX_BINDINGS_PER_QQ = 2
 OFFICIAL_QID_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 
@@ -1209,7 +1212,8 @@ class DatabaseManager:
 
     def resolve_user_id(self, platform_name: str, user_id: str) -> str:
         """将已绑定的官方机器人 QID 解析为普通 QQ 号。"""
-        if str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower() != OFFICIAL_PLATFORM_NAME:
+        normalized = str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        if normalized not in OFFICIAL_PLATFORM_NAMES:
             return str(user_id)
         with self._get_connection() as conn:
             row = conn.execute(
@@ -1838,7 +1842,10 @@ class GuessLyricsPlugin(Star):
             platform_name = getter() if callable(getter) else DEFAULT_PLATFORM_NAME
         except Exception:
             platform_name = DEFAULT_PLATFORM_NAME
-        return str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        name = str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        if name in OFFICIAL_PLATFORM_NAMES:
+            return OFFICIAL_PLATFORM_NAME
+        return name
 
     def _is_qq_official_event(self, event: AstrMessageEvent) -> bool:
         return self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME

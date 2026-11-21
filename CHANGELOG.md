@@ -1,5 +1,8 @@
 # 更新日志
 
+### v1.5.3
+- 识别 QQ 官方 Webhook 适配器（qq_official_webhook），统一归一到 qq_official；此前 Webhook 模式下绑定解析不生效，分数会按 qq_official_webhook 另记一份。
+
 ### v1.5.2
 - 自动模式状态在早退/异常时也会清理（外层 try/finally）；此前早退会把 auto_sessions 永久留在集合里，该群再也开不了局。
 - _is_bound_qq_sender 改调 self.db.count_qq_bindings（原方法不存在，per_user_replace 下会 AttributeError）。
