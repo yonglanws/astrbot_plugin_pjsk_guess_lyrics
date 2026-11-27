@@ -366,8 +366,9 @@ class BindingAdapter:
             info["message"] = "本地数据库文件不存在。"
             return info
         info["db_exists"] = True
-        conn = sqlite3.connect(self._ro_uri(path), uri=True, timeout=2.0)
+        conn = sqlite3.connect(self._ro_uri(path), uri=True, timeout=5.0)
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             names = {
                 str(row[0])
                 for row in conn.execute(
@@ -415,9 +416,10 @@ class BindingAdapter:
         path = self._db_path()
         if not path or not os.path.isfile(path):
             return []
-        conn = sqlite3.connect(self._ro_uri(path), uri=True, timeout=2.0)
+        conn = sqlite3.connect(self._ro_uri(path), uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
             rows = conn.execute(
                 f"SELECT official_platform, official_user_id, qq_user_id, bound_at "
                 f"FROM {BINDING_TABLE} WHERE official_platform = ? "

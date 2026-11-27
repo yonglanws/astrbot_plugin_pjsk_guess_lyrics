@@ -5,6 +5,7 @@ import functools
 import inspect
 import json
 import random
+import threading
 import time
 import os
 import sqlite3
@@ -12,8 +13,9 @@ import urllib.request
 import urllib.error
 import io
 import re
+import uuid
 from datetime import datetime
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, List, Dict, Generator, Tuple
@@ -22,6 +24,11 @@ from urllib.parse import quote
 
 from PIL import Image, ImageDraw, ImageFont
 from pilmoji import Pilmoji
+
+try:
+    import aiohttp
+except ImportError:  # pragma: no cover - fallback when aiohttp unavailable
+    aiohttp = None  # type: ignore[assignment]
 
 from astrbot.api import logger
 
@@ -77,8 +84,64 @@ except ImportError:
 PLUGIN_NAME = "pjsk_guess_lyrics"
 PLUGIN_AUTHOR = "慵懒午睡"
 PLUGIN_DESCRIPTION = "PJSK歌词猜曲插件"
-PLUGIN_VERSION = "1.5.3"
+PLUGIN_VERSION = "1.5.4"
 PLUGIN_REPO_URL = "https://github.com/yonglanws/astrbot_plugin_pjsk_guess_lyrics"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """进程/线程安全的原子写文本文件。"""
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _text_needs_pilmoji(text: str) -> bool:
+    """判断文本是否包含 Emoji / 非 BMP 字符，纯 ASCII/中日文直接走 PIL 渲染。"""
+    for ch in text:
+        cp = ord(ch)
+        if cp > 0xFFFF or 0x2600 <= cp <= 0x27BF or cp in (0xFE0F, 0x200D, 0x20E3):
+            return True
+    return False
+
+
+_PREFIX_CHARS = ("/", "／", "!", "！")
+
+
+def _strip_optional_prefix(text: str) -> str:
+    s = (text or "").strip()
+    if s and s[0] in _PREFIX_CHARS:
+        return s[1:].strip()
+    return s
+
+
+def _has_command_handler(event: AstrMessageEvent, text: str, is_bare_numeric: bool) -> bool:
+    """检查事件是否命中其他插件的指令过滤器，避免 session_waiter 吞掉无关指令。"""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return False
+    try:
+        handlers = getter("activated_handlers") or ()
+    except Exception:
+        return False
+    starts_with_prefix = bool(text) and text[0] in _PREFIX_CHARS
+    for handler in handlers:
+        filters = getattr(handler, "event_filters", None) or getattr(handler, "filters", None) or ()
+        for flt in filters:
+            fname = type(flt).__name__
+            if fname in ("CommandFilter", "CommandGroupFilter"):
+                return True
+            if fname == "RegexFilter" and starts_with_prefix and not is_bare_numeric:
+                return True
+    return False
 
 
 def _suppress_default_llm(event) -> None:
@@ -126,8 +189,9 @@ def _command(*args, **kwargs):
             @functools.wraps(func)
             async def asyncgen_wrapper(self, event, *f_args, **f_kwargs):
                 _suppress_default_llm(event)
-                async for item in func(self, event, *f_args, **f_kwargs):
-                    yield item
+                async with aclosing(func(self, event, *f_args, **f_kwargs)) as gen:
+                    async for item in gen:
+                        yield item
 
             return register_command(asyncgen_wrapper)
 
@@ -294,14 +358,97 @@ class Config:
 
 
 class CloudJacketLoader:
-    """云端曲绘加载器"""
-    
+    """云端曲绘加载器（复用 aiohttp 连接池、原子落盘、有界 LRU 磁盘缓存）。"""
+
+    MAX_FILE_SIZE = 10 * 1024 * 1024
+    MAX_IMAGE_DIMENSION = 4096
+    MAX_PIXELS = 50 * 1024 * 1024
+    DEFAULT_MAX_CACHE_MB = 150
+    PRUNE_TARGET_RATIO = 0.8
+    PRUNE_INTERVAL_SECONDS = 60.0
+    MTIME_TOUCH_INTERVAL_SECONDS = 3600.0
+
     def __init__(self, cache_dir: Optional[Path] = None, config=None):
         self.cache_dir = cache_dir
         self.config = config or {}
+        self._session = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._session_lock: Optional[asyncio.Lock] = None
+        self._session_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._prune_lock = threading.Lock()
+        self._last_prune_ts: float = 0.0
+        self.max_cache_bytes: Optional[int] = None
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
-    
+
+    def _effective_max_cache_bytes(self) -> int:
+        if self.max_cache_bytes is not None:
+            return max(0, int(self.max_cache_bytes))
+        raw = self.config.get("jacket_cache_max_mb", self.DEFAULT_MAX_CACHE_MB)
+        try:
+            mb = float(self.DEFAULT_MAX_CACHE_MB if raw is None or raw == "" else raw)
+        except (TypeError, ValueError):
+            mb = float(self.DEFAULT_MAX_CACHE_MB)
+        if mb <= 0:
+            return 0
+        return int(mb * 1024 * 1024)
+
+    def _get_session_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._session_lock is None or self._session_lock_loop is not loop:
+            self._session_lock = asyncio.Lock()
+            self._session_lock_loop = loop
+        return self._session_lock
+
+    async def _get_session(self):
+        if aiohttp is None:
+            return None
+        loop = asyncio.get_running_loop()
+        if (
+            self._session is not None
+            and not self._session.closed
+            and self._session_loop is loop
+        ):
+            return self._session
+        async with self._get_session_lock():
+            if (
+                self._session is not None
+                and not self._session.closed
+                and self._session_loop is loop
+            ):
+                return self._session
+            if self._session is not None and not self._session.closed:
+                if self._session_loop is loop:
+                    try:
+                        await self._session.close()
+                    except Exception:
+                        pass
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15, connect=5),
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            self._session_loop = loop
+            return self._session
+
+    async def close(self) -> None:
+        """关闭复用的 aiohttp ClientSession。"""
+        session = self._session
+        session_loop = self._session_loop
+        self._session = None
+        self._session_loop = None
+        if session is not None and not session.closed:
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if session_loop is None or session_loop is cur_loop:
+                try:
+                    await session.close()
+                except Exception as exc:
+                    logger.warning(f"关闭曲绘下载会话失败: {exc}")
+
+    terminate = close
+
     def _format_jacket_id(self, music_id: int) -> str:
         """格式化曲绘 ID：1-99 补零至三位，其余保持原样。"""
         return f"{music_id:03d}" if 1 <= music_id <= 99 else str(music_id)
@@ -316,49 +463,291 @@ class CloudJacketLoader:
         jacket_id = self._format_jacket_id(music_id)
         return f"{base_url}/music/jacket/jacket_s_{jacket_id}/jacket_s_{jacket_id}.png"
 
-    def load_jacket_image(self, music_id: int, server: str = SERVER_JP) -> Optional[Image.Image]:
-        """从云端加载曲绘图片"""
-        if self.cache_dir:
-            cache_file = self.cache_dir / f"{server}_{music_id}.png"
-            if cache_file.exists():
-                try:
-                    with Image.open(cache_file) as img:
-                        return img.copy()
-                except (IOError, OSError) as e:
-                    logger.warning(f"Failed to load cached image {cache_file}: {e}")
+    def _cache_file_for(self, music_id: int, server: str = SERVER_JP) -> Optional[Path]:
+        if not self.cache_dir:
+            return None
+        return self.cache_dir / f"{server}_{music_id}.png"
+
+    @classmethod
+    def _touch_mtime_throttled(cls, path: Path, st_mtime: float) -> None:
+        now = time.time()
+        if now - st_mtime > cls.MTIME_TOUCH_INTERVAL_SECONDS:
+            try:
+                os.utime(path, (now, now))
+            except OSError:
+                pass
+
+    def prune_cache_sync(self, *, force: bool = False) -> int:
+        """按最近使用时间 (mtime/atime) 淘汰超限曲绘缓存，直到降至上限 80%。"""
+        if not self.cache_dir or not self.cache_dir.exists():
+            return 0
+        limit = self._effective_max_cache_bytes()
+        if limit <= 0:
+            return 0
+        with self._prune_lock:
+            now_mono = time.monotonic()
+            if not force and (now_mono - self._last_prune_ts) < self.PRUNE_INTERVAL_SECONDS:
+                return 0
+            self._last_prune_ts = now_mono
+            now = time.time()
+            entries: list[tuple[float, int, Path]] = []
+            total = 0
+            try:
+                for path in self.cache_dir.iterdir():
+                    if not path.is_file():
+                        continue
                     try:
-                        cache_file.unlink()
+                        st = path.stat()
                     except OSError:
-                        pass
-        
+                        continue
+                    if ".tmp" in path.name:
+                        if now - st.st_mtime > 600:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    entries.append((max(st.st_mtime, st.st_atime), st.st_size, path))
+                    total += st.st_size
+            except OSError:
+                return 0
+            if total <= limit:
+                return 0
+            target = int(limit * self.PRUNE_TARGET_RATIO)
+            entries.sort(key=lambda item: item[0])
+            removed = 0
+            for _, size, path in entries:
+                if total <= target:
+                    break
+                try:
+                    path.unlink(missing_ok=True)
+                    total -= size
+                    removed += 1
+                except OSError:
+                    continue
+            if removed:
+                logger.info(
+                    f"[歌词猜曲] 曲绘缓存 LRU 清理完成，删除 {removed} 个文件，"
+                    f"当前约 {total / 1024 / 1024:.1f} MB。"
+                )
+            return removed
+
+    async def prune_cache(self, *, force: bool = False) -> int:
+        """异步在工作线程执行曲绘缓存 LRU 清理。"""
+        return await asyncio.to_thread(self.prune_cache_sync, force=force)
+
+    @staticmethod
+    def _atomic_save_png(img: Image.Image, target: Path, raw_png_bytes: Optional[bytes] = None) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            if raw_png_bytes:
+                tmp.write_bytes(raw_png_bytes)
+            else:
+                img.save(tmp, format="PNG", optimize=True)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def _load_cached_image_sync(self, cache_file: Optional[Path]) -> Optional[Image.Image]:
+        if not cache_file or not cache_file.exists():
+            return None
+        try:
+            st = cache_file.stat()
+            with Image.open(cache_file) as img:
+                img.load()
+                copy = img.copy()
+            self._touch_mtime_throttled(cache_file, st.st_mtime)
+            return copy
+        except Exception as e:
+            logger.warning(f"Failed to load cached image {cache_file}: {e}")
+            try:
+                cache_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def _check_cached_file_sync(self, cache_file: Optional[Path]) -> Optional[Path]:
+        if not cache_file or not cache_file.is_file():
+            return None
+        try:
+            st = cache_file.stat()
+            if st.st_size > 0:
+                self._touch_mtime_throttled(cache_file, st.st_mtime)
+                return cache_file
+        except OSError:
+            pass
+        return None
+
+    def _decode_and_cache_sync(
+        self,
+        img_data: bytes,
+        music_id: int,
+        cache_file: Optional[Path],
+    ) -> Optional[Image.Image]:
+        with Image.open(io.BytesIO(img_data)) as opened:
+            width, height = opened.size
+            if width > self.MAX_IMAGE_DIMENSION or height > self.MAX_IMAGE_DIMENSION:
+                logger.warning(
+                    f"Image dimensions too large for music_id {music_id}: {width}x{height}"
+                )
+                return None
+            if width * height > self.MAX_PIXELS:
+                logger.warning(
+                    f"Image pixel count too large for music_id {music_id}: {width * height}"
+                )
+                return None
+            is_png = (opened.format or "").upper() == "PNG"
+            opened.load()
+            result = opened.copy()
+
+        if cache_file:
+            try:
+                self._atomic_save_png(result, cache_file, raw_png_bytes=img_data if is_png else None)
+                self.prune_cache_sync(force=False)
+            except Exception as save_error:
+                logger.warning(f"Failed to cache jacket image: {save_error}")
+        return result
+
+    def _download_bytes_sync(self, url: str, music_id: int) -> Optional[bytes]:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            content_length = response.headers.get("Content-Length") if response.headers else None
+            if content_length:
+                try:
+                    if int(content_length) > self.MAX_FILE_SIZE:
+                        logger.warning(f"Image Content-Length too large for music_id {music_id}: {content_length}")
+                        return None
+                except ValueError:
+                    pass
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = response.read(8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self.MAX_FILE_SIZE:
+                    logger.warning(f"Image file too large for music_id {music_id}: {total} bytes")
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    async def _download_bytes_async(self, url: str, music_id: int) -> Optional[bytes]:
+        session = await self._get_session()
+        if session is None:
+            return await asyncio.to_thread(self._download_bytes_sync, url, music_id)
+        async with session.get(url) as response:
+            if response.status != 200:
+                logger.warning(
+                    f"Failed to download jacket for music_id {music_id}: HTTP {response.status}"
+                )
+                return None
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    if int(content_length) > self.MAX_FILE_SIZE:
+                        logger.warning(
+                            f"Image Content-Length too large for music_id {music_id}: {content_length}"
+                        )
+                        return None
+                except ValueError:
+                    pass
+            buf = bytearray()
+            async for chunk in response.content.iter_chunked(8192):
+                buf.extend(chunk)
+                if len(buf) > self.MAX_FILE_SIZE:
+                    logger.warning(
+                        f"Image file too large for music_id {music_id}: {len(buf)} bytes"
+                    )
+                    return None
+            return bytes(buf)
+
+    def load_jacket_image(self, music_id: int, server: str = SERVER_JP) -> Optional[Image.Image]:
+        """同步加载曲绘图片（保留向后兼容；异步路径请调用 load_jacket_image_async）。"""
+        cache_file = self._cache_file_for(music_id, server)
+        cached = self._load_cached_image_sync(cache_file)
+        if cached is not None:
+            return cached
+
         url = self.get_jacket_url(music_id, server)
         if not url:
             return None
-        
+
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=10) as response:
-                img_data = response.read()
-                img = Image.open(io.BytesIO(img_data))
-                img.load()
-                
-                if self.cache_dir:
-                    try:
-                        cache_file = self.cache_dir / f"{server}_{music_id}.png"
-                        img.save(cache_file)
-                    except (IOError, OSError) as save_error:
-                        logger.warning(f"Failed to cache jacket image: {save_error}")
-                
-                return img
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, IOError) as e:
+            img_data = self._download_bytes_sync(url, music_id)
+            if not img_data:
+                return None
+            return self._decode_and_cache_sync(img_data, music_id, cache_file)
+        except Exception as e:
             logger.warning(f"Failed to load jacket from cloud for music_id {music_id}: {e}")
             return None
+
+    def ensure_jacket_cached(self, music_id: int, server: str = SERVER_JP) -> Optional[Path]:
+        """同步确保曲绘已缓存为有效本地 PNG 文件并返回其路径。"""
+        cache_file = self._cache_file_for(music_id, server)
+        existing = self._check_cached_file_sync(cache_file)
+        if existing is not None:
+            return existing
+        img = self.load_jacket_image(music_id, server)
+        if img is None:
+            return None
+        try:
+            if cache_file and cache_file.is_file():
+                return cache_file
+        finally:
+            img.close()
+        return None
 
     async def load_jacket_image_async(
         self, music_id: int, server: str = SERVER_JP
     ) -> Optional[Image.Image]:
-        """异步卸载到线程池加载云端曲绘，避免直接调用阻塞事件循环。"""
-        return await asyncio.to_thread(self.load_jacket_image, music_id, server)
+        """异步复用 aiohttp 连接池加载曲绘，并在工作线程解码与原子缓存。"""
+        cache_file = self._cache_file_for(music_id, server)
+        cached = await asyncio.to_thread(self._load_cached_image_sync, cache_file)
+        if cached is not None:
+            return cached
+
+        url = self.get_jacket_url(music_id, server)
+        if not url:
+            return None
+
+        try:
+            img_data = await self._download_bytes_async(url, music_id)
+            if not img_data:
+                return None
+            return await asyncio.to_thread(
+                self._decode_and_cache_sync, img_data, music_id, cache_file
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Failed to load jacket from cloud for music_id {music_id}: {e}")
+            return None
+
+    async def ensure_jacket_cached_async(
+        self, music_id: int, server: str = SERVER_JP
+    ) -> Optional[Path]:
+        """异步复用 aiohttp 连接池确保曲绘已落盘缓存并返回路径。"""
+        cache_file = self._cache_file_for(music_id, server)
+        existing = await asyncio.to_thread(self._check_cached_file_sync, cache_file)
+        if existing is not None:
+            return existing
+        img = await self.load_jacket_image_async(music_id, server)
+        if img is None:
+            return None
+        try:
+            if cache_file and await asyncio.to_thread(cache_file.is_file):
+                return cache_file
+        finally:
+            img.close()
+        return None
 
 
 class LocalDataManager:
@@ -526,6 +915,15 @@ class LrcParser:
         r"illustrator|movie|mixing)\s*[:：]",
         re.IGNORECASE,
     )
+    # 行首 LRC 时间戳（如 [03:01.66] / [00:00.00-1] / 连续多时间戳），剥离而非整行丢弃
+    _TIMESTAMP_PREFIX = re.compile(
+        r"^(?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3}(?:-\d+)?)?\])+\s*"
+    )
+    # 纯 LRC 元信息标记行（[ti:...] / [by:...] / [翻译：...] / [来自本家] / 异常负时间戳 [0-1:...]）
+    _META_TAG_LINE = re.compile(
+        r"^\[(?:ti|ar|al|by|offset|re|ve|length|翻译|翻譯|来自|來自|来源|來源|0-\d+:[^\]]*)[^\]]*\]$",
+        re.IGNORECASE,
+    )
     
     @classmethod
     def parse(cls, lrc_path: Path) -> List[str]:
@@ -550,12 +948,15 @@ class LrcParser:
     
     @classmethod
     def _extract_lyrics(cls, content: str) -> List[str]:
-        """从内容中提取歌词（跳过 LRC 标记行与开头段的制作名单）"""
+        """从内容中提取歌词（剥离时间戳、跳过元信息标记行与开头段的制作名单，保留方括号歌词）。"""
         lyrics = []
         leading = True
-        for line in content.split('\n'):
-            line = line.strip()
-            if not line or line.startswith('['):
+        for raw_line in content.split('\n'):
+            line = raw_line.strip()
+            if not line:
+                continue
+            line = cls._TIMESTAMP_PREFIX.sub("", line).strip()
+            if not line or cls._META_TAG_LINE.match(line):
                 continue
             if leading and cls._CREDIT_LINE.match(line):
                 # 只跳过开头连续的名单；中间出现的同名行保留，避免打乱成对顺序
@@ -639,22 +1040,44 @@ class LocalSongManager:
                 return img
         return None
 
+    def ensure_jacket_cached(self, song: SongInfo, server: str = SERVER_JP) -> Optional[Path]:
+        """按当前题库服务器获取曲绘缓存路径。"""
+        if self.cloud_jacket_loader:
+            return self.cloud_jacket_loader.ensure_jacket_cached(song.music_id, server)
+        return None
+
+    async def ensure_jacket_cached_async(
+        self, song: SongInfo, server: str = SERVER_JP
+    ) -> Optional[Path]:
+        """异步按当前题库服务器获取曲绘缓存路径（复用 aiohttp 连接池）。"""
+        if self.cloud_jacket_loader:
+            return await self.cloud_jacket_loader.ensure_jacket_cached_async(
+                song.music_id, server
+            )
+        return None
+
 
 class ImageGenerator:
     """图片生成器"""
-    
+
+    PILMOJI_COOLDOWN_SECONDS = 120.0
+
     def __init__(self, font_path: Optional[Path] = None):
         self.font_path = font_path
         self._font_cache: OrderedDict[tuple[str, int], ImageFont.FreeTypeFont] = OrderedDict()
         self._font_cache_max = 16
+        self._font_lock = threading.Lock()
+        self._pilmoji_lock = threading.Lock()
+        self._pilmoji_cooldown_until: float = 0.0
 
     def _get_font(self, size: int) -> ImageFont.FreeTypeFont:
-        """按需懒加载并按字号去重字体，避免启动时重复 mmap .ttf。"""
+        """线程安全地按需懒加载并按字号去重字体，避免启动时重复 mmap .ttf。"""
         key = (str(self.font_path or ""), int(size))
-        cached = self._font_cache.get(key)
-        if cached is not None:
-            self._font_cache.move_to_end(key)
-            return cached
+        with self._font_lock:
+            cached = self._font_cache.get(key)
+            if cached is not None:
+                self._font_cache.move_to_end(key)
+                return cached
         font = None
         if self.font_path and self.font_path.exists():
             try:
@@ -663,14 +1086,82 @@ class ImageGenerator:
                 logger.error(f"Failed to load fonts: {e}")
         if font is None:
             font = ImageFont.load_default()
-        self._font_cache[key] = font
-        self._font_cache.move_to_end(key)
-        while len(self._font_cache) > self._font_cache_max:
-            self._font_cache.popitem(last=False)
-        return font
+        with self._font_lock:
+            self._font_cache[key] = font
+            self._font_cache.move_to_end(key)
+            while len(self._font_cache) > self._font_cache_max:
+                self._font_cache.popitem(last=False)
+            return font
 
     def clear_fonts(self) -> None:
-        self._font_cache.clear()
+        with self._font_lock:
+            self._font_cache.clear()
+
+    def _is_pilmoji_available(self) -> bool:
+        with self._pilmoji_lock:
+            return time.monotonic() >= self._pilmoji_cooldown_until
+
+    def _trip_pilmoji_breaker(self, err: Exception) -> None:
+        with self._pilmoji_lock:
+            now = time.monotonic()
+            was_open = now < self._pilmoji_cooldown_until
+            self._pilmoji_cooldown_until = now + self.PILMOJI_COOLDOWN_SECONDS
+        if not was_open:
+            logger.warning(
+                f"Pilmoji 远端表情渲染失败，已降级为 PIL 文本渲染并熔断 {int(self.PILMOJI_COOLDOWN_SECONDS)}s: {err}"
+            )
+
+    def _draw_safe_text(
+        self,
+        img: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        pilmoji_ctx,
+        xy: Tuple[int, int],
+        text: str,
+        *,
+        font: ImageFont.FreeTypeFont,
+        fill,
+        anchor: Optional[str] = None,
+        emoji_position_offset: Tuple[int, int] = (0, 0),
+    ) -> None:
+        """纯文本直接走 PIL 绘制；含 Emoji 时走 Pilmoji 并在网络/SSL 异常时自动降级并熔断。"""
+        safe_text = str(text or "")
+        if pilmoji_ctx is not None and _text_needs_pilmoji(safe_text) and self._is_pilmoji_available():
+            try:
+                kwargs = {"font": font, "fill": fill, "emoji_position_offset": emoji_position_offset}
+                if anchor is not None:
+                    kwargs["anchor"] = anchor
+                pilmoji_ctx.text(xy, safe_text, **kwargs)
+                return
+            except Exception as err:
+                self._trip_pilmoji_breaker(err)
+        pil_kwargs = {"font": font, "fill": fill}
+        if anchor is not None:
+            pil_kwargs["anchor"] = anchor
+        try:
+            draw.text(xy, safe_text, **pil_kwargs)
+        except ValueError:
+            # 某些默认位图字体不支持 anchor 参数时回退无 anchor 绘制
+            draw.text(xy, safe_text, font=font, fill=fill)
+
+    def _measure_safe_text(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.FreeTypeFont,
+    ) -> Tuple[int, int]:
+        safe_text = str(text or "")
+        if not safe_text:
+            return 0, 0
+        try:
+            bbox = draw.textbbox((0, 0), safe_text, font=font)
+            return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+        except Exception:
+            try:
+                bbox = font.getbbox(safe_text)
+                return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
+            except Exception:
+                return len(safe_text) * 16, 20
 
     @property
     def lyrics_jp_font(self):
@@ -737,11 +1228,34 @@ class ImageGenerator:
             )
 
     def _truncate_text(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> str:
-        """截断文本以适应最大宽度（顺带把换行/连续空白压成单空格）"""
-        text = " ".join(text.split())
-        while self._get_text_width(draw, text + "...", font) > max_width and len(text) > 0:
+        """截断文本以适应最大宽度（顺带把换行/连续空白压成单空格，超长时补省略号）。"""
+        text = " ".join(str(text or "").split())
+        if not text or self._get_text_width(draw, text, font) <= max_width:
+            return text
+        ellipsis = "..."
+        while text and self._get_text_width(draw, text + ellipsis, font) > max_width:
             text = text[:-1]
-        return text
+        return (text + ellipsis) if text else ellipsis
+
+    def _wrap_line(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> List[str]:
+        """按像素宽度折行，避免长歌词左右被裁切。"""
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return []
+        if self._get_text_width(draw, clean, font) <= max_width:
+            return [clean]
+        wrapped: List[str] = []
+        current = ""
+        for ch in clean:
+            candidate = current + ch
+            if current and self._get_text_width(draw, candidate, font) > max_width:
+                wrapped.append(current)
+                current = ch
+            else:
+                current = candidate
+        if current:
+            wrapped.append(current)
+        return wrapped
     
     @staticmethod
     def _lyrics_pairs(lyrics_lines: List[str]) -> List[Tuple[str, str]]:
@@ -753,6 +1267,7 @@ class ImageGenerator:
 
     def create_lyrics_image(self, lyrics_lines: List[str]) -> Optional[Image.Image]:
         """创建歌词图片（白色色调，原文与中文译文交替显示）"""
+        dummy_img = None
         try:
             lyric_pairs = self._lyrics_pairs(lyrics_lines)
             if not lyric_pairs:
@@ -760,50 +1275,73 @@ class ImageGenerator:
 
             colors = Config.Color
             padding = 50
-            line_spacing = 8
+            line_spacing = 10
             jp_cn_gap = 4
+            sub_line_gap = 4
+            max_content_width = Config.Image.MAX_WIDTH - padding * 2
 
-            dummy_draw = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+            dummy_img = Image.new('RGB', (1, 1))
+            dummy_draw = ImageDraw.Draw(dummy_img)
+            wrapped_pairs: List[Tuple[List[str], List[str]]] = []
             max_text_width = 0
             for original, translation in lyric_pairs:
-                for line, font in ((original, self.lyrics_jp_font), (translation, self.lyrics_cn_font)):
-                    if line:
-                        bbox = dummy_draw.textbbox((0, 0), line, font=font)
-                        max_text_width = max(max_text_width, bbox[2] - bbox[0])
+                jp_lines = self._wrap_line(dummy_draw, original, self.lyrics_jp_font, max_content_width)
+                cn_lines = self._wrap_line(dummy_draw, translation, self.lyrics_cn_font, max_content_width) if translation else []
+                wrapped_pairs.append((jp_lines, cn_lines))
+                for line in jp_lines:
+                    max_text_width = max(max_text_width, self._get_text_width(dummy_draw, line, self.lyrics_jp_font))
+                for line in cn_lines:
+                    max_text_width = max(max_text_width, self._get_text_width(dummy_draw, line, self.lyrics_cn_font))
 
-            img_width = min(Config.Image.MAX_WIDTH, max_text_width + padding * 2)
+            img_width = max(360, min(Config.Image.MAX_WIDTH, max_text_width + padding * 2))
             jp_height = Config.Image.FontSize.LYRICS_JP
             cn_height = Config.Image.FontSize.LYRICS_CN
-            pair_height = jp_height + cn_height + jp_cn_gap + line_spacing
-            img_height = len(lyric_pairs) * pair_height + padding * 2 + 80
+
+            total_content_height = 0
+            for jp_lines, cn_lines in wrapped_pairs:
+                if jp_lines:
+                    total_content_height += len(jp_lines) * jp_height + max(0, len(jp_lines) - 1) * sub_line_gap
+                if cn_lines:
+                    total_content_height += jp_cn_gap + len(cn_lines) * cn_height + max(0, len(cn_lines) - 1) * sub_line_gap
+                total_content_height += line_spacing
+            img_height = total_content_height + padding * 2 + 80
 
             img = Image.new('RGB', (img_width, img_height), colors.BG_WHITE)
             draw = ImageDraw.Draw(img)
             title = "歌词片段"
             title_width = self._get_text_width(draw, title, self.title_font)
-            draw.text(((img_width - title_width) // 2, 20), title, font=self.title_font, fill=colors.TEXT_ACCENT)
+            draw.text((max(padding, (img_width - title_width) // 2), 20), title, font=self.title_font, fill=colors.TEXT_ACCENT)
 
-            for index, (original, translation) in enumerate(lyric_pairs):
-                y = padding + 60 + index * pair_height
-                original_width = self._get_text_width(draw, original, self.lyrics_jp_font)
-                draw.text(
-                    ((img_width - original_width) // 2, y),
-                    original,
-                    font=self.lyrics_jp_font,
-                    fill=colors.TEXT_JP,
-                )
-                if translation:
-                    translation_width = self._get_text_width(draw, translation, self.lyrics_cn_font)
+            y = padding + 60
+            for jp_lines, cn_lines in wrapped_pairs:
+                for idx_j, original in enumerate(jp_lines):
+                    original_width = self._get_text_width(draw, original, self.lyrics_jp_font)
                     draw.text(
-                        ((img_width - translation_width) // 2, y + jp_height + jp_cn_gap),
-                        translation,
-                        font=self.lyrics_cn_font,
-                        fill=colors.TEXT_GRAY,
+                        (max(padding, (img_width - original_width) // 2), y),
+                        original,
+                        font=self.lyrics_jp_font,
+                        fill=colors.TEXT_JP,
                     )
+                    y += jp_height + (sub_line_gap if idx_j < len(jp_lines) - 1 else 0)
+                if cn_lines:
+                    y += jp_cn_gap
+                    for idx_c, translation in enumerate(cn_lines):
+                        translation_width = self._get_text_width(draw, translation, self.lyrics_cn_font)
+                        draw.text(
+                            (max(padding, (img_width - translation_width) // 2), y),
+                            translation,
+                            font=self.lyrics_cn_font,
+                            fill=colors.TEXT_GRAY,
+                        )
+                        y += cn_height + (sub_line_gap if idx_c < len(cn_lines) - 1 else 0)
+                y += line_spacing
             return img
         except (IOError, OSError, ValueError, KeyError) as e:
             logger.error(f"Failed to create lyrics image: {e}")
             return None
+        finally:
+            if dummy_img is not None:
+                dummy_img.close()
     
 
     
@@ -831,7 +1369,8 @@ class ImageGenerator:
             img = Image.new('RGB', (img_width, img_height), colors.BG_LIGHT)
             draw = ImageDraw.Draw(img)
             
-            header_text = "请发送正确答案 (1-10)"
+            option_total = max(1, len(options))
+            header_text = f"请发送正确答案 (1-{option_total})"
             header_width = self._get_text_width(draw, header_text, self.title_font)
             draw.text(((img_width - header_width) // 2, 20), header_text, font=self.title_font, fill=colors.TEXT_ACCENT)
             
@@ -879,23 +1418,28 @@ class ImageGenerator:
         max_text_width = grid.CARD_WIDTH - grid.COVER_SIZE - grid.CARD_PADDING * 3
         
         num_text = f"{num}."
+        num_offset = max(35, self._get_text_width(draw, num_text, self.card_title_font) + 8)
+        title_max_width = max(40, max_text_width - num_offset)
         draw.text((text_start_x, y + grid.CARD_PADDING), num_text, font=self.card_title_font, fill=colors.TEXT_ACCENT)
         
         if cn_title:
-            title = self._truncate_text(draw, cn_title, self.card_title_font, max_text_width)
-            draw.text((text_start_x + 35, y + grid.CARD_PADDING), title, font=self.card_title_font, fill=colors.TEXT_DARK)
+            title = self._truncate_text(draw, cn_title, self.card_title_font, title_max_width)
+            draw.text((text_start_x + num_offset, y + grid.CARD_PADDING), title, font=self.card_title_font, fill=colors.TEXT_DARK)
             
             subtitle = self._truncate_text(draw, original_name, self.card_subtitle_font, max_text_width)
             draw.text((text_start_x, y + grid.CARD_PADDING + 35), subtitle, font=self.card_subtitle_font, fill=colors.TEXT_GRAY)
         else:
-            title = self._truncate_text(draw, original_name, self.card_title_font, max_text_width)
-            draw.text((text_start_x + 35, y + grid.CARD_PADDING), title, font=self.card_title_font, fill=colors.TEXT_DARK)
+            title = self._truncate_text(draw, original_name, self.card_title_font, title_max_width)
+            draw.text((text_start_x + num_offset, y + grid.CARD_PADDING), title, font=self.card_title_font, fill=colors.TEXT_DARK)
             
             subtitle = self._truncate_text(draw, original_name, self.card_subtitle_font, max_text_width)
             draw.text((text_start_x, y + grid.CARD_PADDING + 35), subtitle, font=self.card_subtitle_font, fill=colors.TEXT_LIGHT_GRAY)
     
     def _paste_cover_in_card(self, img: Image.Image, cover_path: str, card_x: int, card_y: int, grid):
         """在卡片内粘贴封面图片（大封面）"""
+        cover_img = None
+        mask = None
+        output = None
         try:
             path = Path(cover_path)
             if not path.exists():
@@ -915,8 +1459,12 @@ class ImageGenerator:
             output.putalpha(mask)
             
             img.paste(output, (cover_x, cover_y), output)
-        except (IOError, OSError) as e:
+        except Exception as e:
             logger.warning(f"Failed to load cover: {e}")
+        finally:
+            for tmp_img in (output, mask, cover_img):
+                if tmp_img is not None:
+                    tmp_img.close()
     
     def save_image(self, img: Image.Image, output_dir: Path, prefix: str = "quiz") -> Optional[str]:
         """保存图片并返回路径"""
@@ -930,7 +1478,11 @@ class ImageGenerator:
             return None
     
     def create_ranking_image(self, rows: List[Tuple], output_dir: Path) -> Optional[str]:
-        """渲染与猜卡面排行榜一致的横向表格图片"""
+        """渲染与猜卡面排行榜一致的横向表格图片（Pilmoji 远端异常自动降级并熔断）"""
+        base_img = None
+        rgba_img = None
+        white_overlay = None
+        img = None
         try:
             width = 850
             base_height = 250
@@ -939,19 +1491,17 @@ class ImageGenerator:
 
             bg_color_start = (230, 240, 255)
             bg_color_end = (200, 210, 240)
-            img = Image.new("RGB", (width, height), bg_color_start)
-            draw_bg = ImageDraw.Draw(img)
+            base_img = Image.new("RGB", (width, height), bg_color_start)
+            draw_bg = ImageDraw.Draw(base_img)
             for y in range(height):
                 r = int(bg_color_start[0] + (bg_color_end[0] - bg_color_start[0]) * y / height)
                 g = int(bg_color_start[1] + (bg_color_end[1] - bg_color_start[1]) * y / height)
                 b = int(bg_color_start[2] + (bg_color_end[2] - bg_color_start[2]) * y / height)
                 draw_bg.line([(0, y), (width, y)], fill=(r, g, b))
 
-            if img.mode != "RGBA":
-                img = img.convert("RGBA")
-
-            white_overlay = Image.new("RGBA", img.size, (255, 255, 255, 100))
-            img = Image.alpha_composite(img, white_overlay)
+            rgba_img = base_img.convert("RGBA")
+            white_overlay = Image.new("RGBA", rgba_img.size, (255, 255, 255, 100))
+            img = Image.alpha_composite(rgba_img, white_overlay)
 
             title_text = "PJSK歌词猜曲排行榜"
             font_color = (30, 30, 50)
@@ -960,155 +1510,128 @@ class ImageGenerator:
             score_color = (235, 120, 20)
             accuracy_color = (0, 128, 128)
 
-            with Pilmoji(img) as pilmoji:
+            draw = ImageDraw.Draw(img)
+            pilmoji_ctx = None
+            if self._is_pilmoji_available():
+                try:
+                    pilmoji_ctx = Pilmoji(img)
+                except Exception as err:
+                    self._trip_pilmoji_breaker(err)
+                    pilmoji_ctx = None
+
+            try:
                 center_x, title_y = int(width / 2), 80
-                pilmoji.text(
-                    (center_x + 2, title_y + 2),
-                    title_text,
-                    font=self.ranking_title_font,
-                    fill=shadow_color,
-                    anchor="mm",
-                    emoji_position_offset=(0, 6),
+                self._draw_safe_text(
+                    img, draw, pilmoji_ctx, (center_x + 2, title_y + 2), title_text,
+                    font=self.ranking_title_font, fill=shadow_color, anchor="mm", emoji_position_offset=(0, 6),
                 )
-                pilmoji.text(
-                    (center_x, title_y),
-                    title_text,
-                    font=self.ranking_title_font,
-                    fill=font_color,
-                    anchor="mm",
-                    emoji_position_offset=(0, 6),
+                self._draw_safe_text(
+                    img, draw, pilmoji_ctx, (center_x, title_y), title_text,
+                    font=self.ranking_title_font, fill=font_color, anchor="mm", emoji_position_offset=(0, 6),
                 )
 
                 headers = ["排名", "玩家", "总分", "正确率", "总次数"]
                 col_positions_header = [40, 150, 500, 610, 720]
-                title_height = pilmoji.getsize(title_text, font=self.ranking_title_font)[1]
+                title_height = self._measure_safe_text(draw, title_text, self.ranking_title_font)[1]
                 current_y = title_y + int(title_height / 2) + 45
                 for header in headers:
-                    pilmoji.text(
-                        (col_positions_header.pop(0), current_y),
-                        header,
-                        font=self.header_font,
-                        fill=header_color,
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (col_positions_header.pop(0), current_y), header,
+                        font=self.header_font, fill=header_color,
                     )
 
                 current_y += 55
                 rank_icons = ["🥇", "🥈", "🥉"]
 
                 for i, row in enumerate(rows):
-                    user_id, user_name, custom_name, score, attempts, correct_attempts = (
-                        str(row[0]), row[1], row[2], str(row[3]), str(row[4]), row[5]
-                    )
+                    user_id = str(row[0] if row[0] is not None else "")
+                    safe_user_name = " ".join(str(row[1] or "未知用户").split()) or "未知用户"
+                    raw_custom = row[2]
+                    safe_custom_name = " ".join(str(raw_custom).split()) if raw_custom else ""
+                    score_val = int(row[3] or 0)
+                    attempts_val = int(row[4] or 0)
+                    correct_val = int(row[5] or 0)
                     is_unbound_official = len(row) > 6 and bool(row[6])
-                    display_name = custom_name if custom_name else user_name
-                    accuracy = f"{(correct_attempts * 100 / int(attempts) if int(attempts) > 0 else 0):.1f}%"
+                    display_name = safe_custom_name if safe_custom_name else safe_user_name
+                    accuracy = f"{(correct_val * 100 / attempts_val if attempts_val > 0 else 0):.1f}%"
 
                     rank = i + 1
                     col_positions = [40, 150, 500, 610, 720]
                     rank_num_align_x = 130
-                    pilmoji.text(
-                        (rank_num_align_x, current_y),
-                        str(rank),
-                        font=self.body_font,
-                        fill=font_color,
-                        anchor="ra",
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (rank_num_align_x, current_y), str(rank),
+                        font=self.body_font, fill=font_color, anchor="ra",
                     )
 
                     if i < 3:
-                        pilmoji.text(
-                            (col_positions[0], current_y - 30),
-                            rank_icons[i],
-                            font=self.medal_font,
-                            fill=font_color,
+                        self._draw_safe_text(
+                            img, draw, pilmoji_ctx, (col_positions[0], current_y - 30), rank_icons[i],
+                            font=self.medal_font, fill=font_color,
                         )
 
                     name_x = col_positions[1]
                     if is_unbound_official:
                         badge_text = "未绑定QQ"
-                        badge_text_width = pilmoji.getsize(
-                            badge_text,
-                            font=self.id_font,
-                        )[0]
+                        badge_text_width = self._measure_safe_text(draw, badge_text, self.id_font)[0]
                         badge_width = badge_text_width + 16
                         badge_height = 26
                         badge_y = current_y + 3
-                        draw = ImageDraw.Draw(img)
                         draw.rounded_rectangle(
-                            [
-                                name_x,
-                                badge_y,
-                                name_x + badge_width,
-                                badge_y + badge_height,
-                            ],
+                            [name_x, badge_y, name_x + badge_width, badge_y + badge_height],
                             radius=8,
                             fill=(115, 125, 150, 230),
                         )
-                        pilmoji.text(
-                            (name_x + 8, badge_y + 4),
-                            badge_text,
-                            font=self.id_font,
-                            fill=(255, 255, 255, 255),
+                        self._draw_safe_text(
+                            img, draw, pilmoji_ctx, (name_x + 8, badge_y + 4), badge_text,
+                            font=self.id_font, fill=(255, 255, 255, 255),
                         )
                         name_x += badge_width + 10
 
-                    max_name_width = col_positions[2] - name_x - 20
-                    if self.body_font.getbbox(display_name)[2] > max_name_width:
-                        while self.body_font.getbbox(display_name + "...")[2] > max_name_width and len(display_name) > 0:
-                            display_name = display_name[:-1]
-                        display_name += "..."
+                    max_name_width = max(40, col_positions[2] - name_x - 20)
+                    display_name = self._truncate_text(draw, display_name, self.body_font, max_name_width)
 
-                    pilmoji.text(
-                        (name_x, current_y),
-                        display_name,
-                        font=self.body_font,
-                        fill=font_color,
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (name_x, current_y), display_name,
+                        font=self.body_font, fill=font_color,
                     )
-                    id_text = f"{user_name} ID: {user_id}"
-                    max_id_width = col_positions[2] - col_positions[1] - 20
-                    if self.id_font.getbbox(id_text)[2] > max_id_width:
-                        while self.id_font.getbbox(id_text + "...")[2] > max_id_width and len(id_text) > 0:
-                            id_text = id_text[:-1]
-                        id_text += "..."
-                    pilmoji.text(
-                        (col_positions[1], current_y + 32),
-                        id_text,
-                        font=self.id_font,
-                        fill=header_color,
+                    id_text = f"{safe_user_name} ID: {user_id}"
+                    max_id_width = max(40, col_positions[2] - col_positions[1] - 20)
+                    id_text = self._truncate_text(draw, id_text, self.id_font, max_id_width)
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (col_positions[1], current_y + 32), id_text,
+                        font=self.id_font, fill=header_color,
                     )
-                    pilmoji.text(
-                        (col_positions[2], current_y),
-                        score,
-                        font=self.body_font,
-                        fill=score_color,
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (col_positions[2], current_y), str(score_val),
+                        font=self.body_font, fill=score_color,
                     )
-                    pilmoji.text(
-                        (col_positions[3], current_y),
-                        accuracy,
-                        font=self.body_font,
-                        fill=accuracy_color,
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (col_positions[3], current_y), accuracy,
+                        font=self.body_font, fill=accuracy_color,
                     )
-                    pilmoji.text(
-                        (col_positions[4], current_y),
-                        attempts,
-                        font=self.body_font,
-                        fill=font_color,
+                    self._draw_safe_text(
+                        img, draw, pilmoji_ctx, (col_positions[4], current_y), str(attempts_val),
+                        font=self.body_font, fill=font_color,
                     )
 
                     separator_y = current_y + 60
                     if i < len(rows) - 1:
-                        draw = ImageDraw.Draw(img)
                         draw.line([(30, separator_y), (width - 30, separator_y)], fill=(200, 200, 210, 128), width=1)
 
                     current_y += 70
 
                 footer_text = f"Generated on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                 footer_y = height - 25
-                pilmoji.text(
-                    (center_x, footer_y),
-                    footer_text,
-                    font=self.id_font,
-                    fill=header_color,
-                    anchor="ms",
+                self._draw_safe_text(
+                    img, draw, pilmoji_ctx, (center_x, footer_y), footer_text,
+                    font=self.id_font, fill=header_color, anchor="ms",
                 )
+            finally:
+                if pilmoji_ctx is not None:
+                    try:
+                        pilmoji_ctx.close()
+                    except Exception:
+                        pass
 
             os.makedirs(output_dir, exist_ok=True)
             img_path = output_dir / f"ranking_{time.time_ns()}.png"
@@ -1118,6 +1641,10 @@ class ImageGenerator:
         except Exception as e:
             logger.error(f"渲染排行榜图片失败: {e}", exc_info=True)
             return None
+        finally:
+            for tmp_img in (img, white_overlay, rgba_img, base_img):
+                if tmp_img is not None:
+                    tmp_img.close()
     def _get_text_height(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
         """获取文本高度"""
         try:
@@ -1178,13 +1705,15 @@ class DatabaseManager:
     
     def __init__(self, db_path: str):
         self.db_path = db_path
-        self._user_rank_cache: Dict[int, Tuple[int, float]] = {}
+        self._user_rank_cache: LRUDict = LRUDict(max_size=500)
+        self._rank_cache_lock = threading.Lock()
         self._cache_ttl = 60
         self._init_db()
     
     def _init_db(self):
         """初始化数据库"""
         with self._get_connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS user_stats (
@@ -1216,6 +1745,14 @@ class DatabaseManager:
                     PRIMARY KEY (official_platform, official_user_id)
                 )
             """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_account_bindings_qq "
+                "ON account_bindings(official_platform, qq_user_id)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_account_bindings_qq_user "
+                "ON account_bindings(qq_user_id)"
+            )
             legacy_rows = cursor.execute(
                 "SELECT user_id FROM user_stats WHERE platform_name = ?",
                 (DEFAULT_PLATFORM_NAME,),
@@ -1231,33 +1768,43 @@ class DatabaseManager:
     
     @contextmanager
     def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        """获取数据库连接的上下文管理器"""
+        """获取数据库连接的上下文管理器（WAL 仅在 _init_db 设置一次）。"""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
             conn.execute("PRAGMA busy_timeout=15000")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA mmap_size=0")
+            conn.execute("PRAGMA temp_store=FILE")
             conn.execute("PRAGMA cache_size=-2048")
+            conn.execute("PRAGMA journal_size_limit=67108864")
             yield conn
         finally:
             conn.close()
     
     def _invalidate_rank_cache(self):
         """清除排名缓存"""
-        self._user_rank_cache.clear()
+        with self._rank_cache_lock:
+            self._user_rank_cache.clear()
 
     def resolve_user_id(self, platform_name: str, user_id: str) -> str:
-        """将已绑定的官方机器人 QID 解析为普通 QQ 号。"""
+        """将已绑定的官方机器人 QID 解析为普通 QQ 号（兼容 openid 大小写）。"""
         normalized = str(platform_name or DEFAULT_PLATFORM_NAME).strip().lower()
+        raw_id = str(user_id)
         if normalized not in OFFICIAL_PLATFORM_NAMES:
-            return str(user_id)
+            return raw_id
         with self._get_connection() as conn:
             row = conn.execute(
                 "SELECT qq_user_id FROM account_bindings "
                 "WHERE official_platform = ? AND official_user_id = ?",
-                (OFFICIAL_PLATFORM_NAME, str(user_id)),
+                (OFFICIAL_PLATFORM_NAME, raw_id),
             ).fetchone()
-        return str(row[0]) if row else str(user_id)
+            if row is None:
+                row = conn.execute(
+                    "SELECT qq_user_id FROM account_bindings "
+                    "WHERE official_platform = ? AND official_user_id = ? COLLATE NOCASE",
+                    (OFFICIAL_PLATFORM_NAME, raw_id),
+                ).fetchone()
+        return str(row[0]) if row else raw_id
 
     def count_qq_bindings(self, qq_user_id: str) -> int:
         """统计某个普通 QQ 号已绑定的官方账号数量（上限 MAX_BINDINGS_PER_QQ）。"""
@@ -1401,26 +1948,32 @@ class DatabaseManager:
             return cursor.fetchone()
     
     def get_user_rank(self, score: int, platform_name: str = DEFAULT_PLATFORM_NAME) -> int:
-        """获取用户排名（带缓存）"""
+        """获取用户排名（带线程安全有界缓存，排除已绑定官机残留行，与排行榜口径一致）"""
         current_time = time.time()
-        
-        # 排名是本插件内的统一排行榜；平台字段只负责定位当前用户记录。
-        cache_key = score
-        if cache_key in self._user_rank_cache:
-            cached_rank, cached_time = self._user_rank_cache[cache_key]
-            if current_time - cached_time < self._cache_ttl:
-                return cached_rank
-        
+        score_val = int(score or 0)
+
+        cache_key = score_val
+        with self._rank_cache_lock:
+            cached = self._user_rank_cache.get(cache_key)
+            if cached is not None:
+                cached_rank, cached_time = cached
+                if current_time - cached_time < self._cache_ttl:
+                    return cached_rank
+
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT COUNT(*) FROM user_stats WHERE score > ?",
-                (score,),
+                "SELECT COUNT(*) FROM user_stats AS s "
+                "LEFT JOIN account_bindings AS b "
+                "ON b.official_platform = s.platform_name AND b.official_user_id = s.user_id "
+                "WHERE s.score > ? AND (b.official_user_id IS NULL OR s.platform_name != ?)",
+                (score_val, OFFICIAL_PLATFORM_NAME),
             )
-            rank = cursor.fetchone()[0] + 1
-            
+            rank = int(cursor.fetchone()[0]) + 1
+
+        with self._rank_cache_lock:
             self._user_rank_cache[cache_key] = (rank, current_time)
-            return rank
+        return rank
     
     def update_user_game_result(
         self,
@@ -1435,15 +1988,18 @@ class DatabaseManager:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                """INSERT INTO user_stats (user_id, user_name, platform_name, score, attempts, correct_attempts, last_play_date)
-                   VALUES (?, ?, ?, ?, 1, ?, ?)
+                """INSERT INTO user_stats (
+                       user_id, user_name, platform_name, score, attempts,
+                       correct_attempts, last_play_date, daily_plays
+                   )
+                   VALUES (?, ?, ?, ?, 1, ?, ?, 0)
                    ON CONFLICT(user_id, platform_name) DO UPDATE SET
-                       score = score + excluded.score,
-                       attempts = attempts + 1,
-                       correct_attempts = correct_attempts + excluded.correct_attempts,
+                       score = COALESCE(user_stats.score, 0) + excluded.score,
+                       attempts = COALESCE(user_stats.attempts, 0) + 1,
+                       correct_attempts = COALESCE(user_stats.correct_attempts, 0) + excluded.correct_attempts,
                        user_name = excluded.user_name
                 """,
-                    (user_id, user_name, platform_name, score, 1 if correct else 0, today)
+                (user_id, user_name, platform_name, score, 1 if correct else 0, today),
             )
             conn.commit()
             self._invalidate_rank_cache()
@@ -1474,6 +2030,65 @@ class DatabaseManager:
                     last_play_date = excluded.last_play_date
                 """,
                 (user_id, user_name, platform_name, today),
+            )
+            conn.commit()
+
+    def consume_daily_play(
+        self,
+        user_id: str,
+        user_name: str,
+        daily_limit: int,
+        platform_name: str = DEFAULT_PLATFORM_NAME,
+    ) -> bool:
+        """原子检查并扣减今日开局次数，避免跨群并发绕过每日上限。"""
+        today = time.strftime("%Y-%m-%d")
+        with self._get_connection() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT daily_plays, last_play_date FROM user_stats "
+                    "WHERE user_id = ? AND platform_name = ?",
+                    (user_id, platform_name),
+                ).fetchone()
+                current_plays = int(row[0] or 0) if (row and row[1] == today) else 0
+                if daily_limit >= 0 and current_plays >= daily_limit:
+                    conn.rollback()
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO user_stats (
+                        user_id, user_name, platform_name, last_play_date, daily_plays
+                    )
+                    VALUES (?, ?, ?, ?, 1)
+                    ON CONFLICT(user_id, platform_name) DO UPDATE SET
+                        user_name = excluded.user_name,
+                        daily_plays = CASE
+                            WHEN user_stats.last_play_date = excluded.last_play_date
+                            THEN COALESCE(user_stats.daily_plays, 0) + 1
+                            ELSE 1
+                        END,
+                        last_play_date = excluded.last_play_date
+                    """,
+                    (user_id, user_name, platform_name, today),
+                )
+                conn.commit()
+                return True
+            except Exception:
+                conn.rollback()
+                raise
+
+    def refund_daily_play(
+        self,
+        user_id: str,
+        platform_name: str = DEFAULT_PLATFORM_NAME,
+    ) -> None:
+        """开局消息发送失败时退回刚刚扣减的一次今日次数。"""
+        today = time.strftime("%Y-%m-%d")
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE user_stats SET daily_plays = MAX(0, COALESCE(daily_plays, 0) - 1) "
+                "WHERE user_id = ? AND platform_name = ? AND last_play_date = ?",
+                (user_id, platform_name, today),
             )
             conn.commit()
     
@@ -1513,6 +2128,7 @@ class DatabaseManager:
                 ),
             )
             conn.commit()
+            self._invalidate_rank_cache()
     
     def can_play_today(
         self,
@@ -1521,7 +2137,7 @@ class DatabaseManager:
         platform_name: str = DEFAULT_PLATFORM_NAME,
     ) -> bool:
         """检查用户今日是否还能游戏"""
-        if daily_limit == -1:
+        if daily_limit < 0:
             return True
         
         today = time.strftime("%Y-%m-%d")
@@ -1534,7 +2150,7 @@ class DatabaseManager:
             )
             user_data = cursor.fetchone()
             if user_data and user_data[1] == today:
-                return user_data[0] < daily_limit
+                return int(user_data[0] or 0) < daily_limit
             return True
     
     def set_custom_name(
@@ -1586,48 +2202,63 @@ class DatabaseManager:
             return True
     
     def get_ranking(self, limit: int) -> List[Tuple]:
-        """获取排行榜数据"""
+        """获取排行榜数据（过滤 0 分与已绑定官机残留行，稳定排序）"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT user_id, user_name, custom_name, score, attempts, correct_attempts, "
-                "CASE WHEN platform_name = ? AND NOT EXISTS ("
-                "SELECT 1 FROM account_bindings AS b WHERE b.official_platform = user_stats.platform_name "
-                "AND b.official_user_id = user_stats.user_id) THEN 1 ELSE 0 END "
-                "FROM user_stats ORDER BY score DESC LIMIT ?",
-                (OFFICIAL_PLATFORM_NAME, limit)
+                "SELECT s.user_id, s.user_name, s.custom_name, s.score, s.attempts, s.correct_attempts, "
+                "CASE WHEN s.platform_name = ? AND b.official_user_id IS NULL THEN 1 ELSE 0 END "
+                "FROM user_stats AS s "
+                "LEFT JOIN account_bindings AS b "
+                "ON b.official_platform = s.platform_name AND b.official_user_id = s.user_id "
+                "WHERE s.score > 0 "
+                "AND (b.official_user_id IS NULL OR s.platform_name != ?) "
+                "ORDER BY s.score DESC, s.correct_attempts DESC, s.user_id ASC LIMIT ?",
+                (OFFICIAL_PLATFORM_NAME, OFFICIAL_PLATFORM_NAME, max(1, int(limit))),
             )
             return cursor.fetchall()
 
 
 class NonAnswerSkipFilter(SessionFilter):
-    """让明显不是答案的消息绕开对局 waiter。
+    """让明显不是答案的消息绕开对局 waiter，并用插件命名空间隔离会话键。
 
     AstrBot 4.30 的 SessionFilter 只能决定「会话键」：命中 waiter 的事件一定会被
-    stop_event 吞掉，与 handler 里的判断无关。这里给不可能命中的消息换一个独立
-    会话键（会话键 + 发送者），让别的插件的 / 指令和超长文本继续走正常处理。
-    首次调用是 session_waiter 注册自己，必须返回真实会话键。
+    stop_event 吞掉。歌词猜曲仅接受控制词与 1..N 数字选项，其余群聊消息与其他
+    插件的指令全部路由到跳过键，避免误吞。
     """
 
+    NAMESPACE = "guess_lyrics"
     CONTROL_WORDS = {"退出", "退出本局", "仅退出本局", "退出自动模式"}
-    MAX_ANSWER_LEN = 60
 
-    def __init__(self) -> None:
+    def __init__(self, max_option: int = Config.DEFAULT_OPTION_COUNT) -> None:
         self._registered = False
+        self._target_session: Optional[str] = None
+        self._max_option = max(1, int(max_option))
 
     def filter(self, event: AstrMessageEvent) -> str:
-        base = event.unified_msg_origin
+        base = f"{self.NAMESPACE}:{event.unified_msg_origin}"
         if not self._registered:
             self._registered = True
+            self._target_session = base
             return base
+        if self._target_session is not None and base != self._target_session:
+            return f"{self.NAMESPACE}:skip:{id(event)}"
 
         text = (event.message_str or "").strip()
-        stripped = text[1:].strip() if text.startswith("/") else text
+        stripped = _strip_optional_prefix(text)
         if stripped in self.CONTROL_WORDS:
             return base
-        if len(stripped) > self.MAX_ANSWER_LEN:
-            return f"{base}|skip|{event.get_sender_id()}"
-        return base
+
+        is_bare_numeric = (
+            stripped.isascii()
+            and stripped.isdigit()
+            and 1 <= int(stripped) <= self._max_option
+        )
+        if _has_command_handler(event, text, is_bare_numeric):
+            return f"{self.NAMESPACE}:skip:{id(event)}"
+        if is_bare_numeric:
+            return base
+        return f"{self.NAMESPACE}:skip:{id(event)}"
 
 
 @register(PLUGIN_NAME, PLUGIN_AUTHOR, PLUGIN_DESCRIPTION, PLUGIN_VERSION, PLUGIN_REPO_URL)
@@ -1667,7 +2298,7 @@ class GuessLyricsPlugin(Star):
         
         self.active_game_sessions: set = set()
         self.game_sessions: Dict[str, GameSession] = LRUDict(max_size=Config.MAX_SESSION_CACHE_SIZE)
-        self.session_locks: Dict[str, asyncio.Lock] = {}
+        self.session_locks: Dict[str, asyncio.Lock] = LRUDict(max_size=Config.MAX_SESSION_CACHE_SIZE)
         self.last_game_end_time: Dict[str, float] = LRUDict(max_size=Config.MAX_SESSION_CACHE_SIZE)
         self._lock_creation_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task] = set()
@@ -1690,8 +2321,8 @@ class GuessLyricsPlugin(Star):
 
         self._cleanup_output_dir()
         self._cleanup_task = self._track_task(asyncio.create_task(self._periodic_cleanup()))
-        self._init_task = self._track_task(asyncio.create_task(self._initialize_data()))
-        self._master_task = self._track_task(asyncio.create_task(self._start_master_data()))
+        self._init_task = self._track_task(asyncio.create_task(self._startup_sequence()))
+        self._master_task = self._init_task
 
         logger.info(f"PJSK Guess Lyrics Plugin initialized (v{PLUGIN_VERSION})")
 
@@ -1704,6 +2335,15 @@ class GuessLyricsPlugin(Star):
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         return task
+
+    async def _startup_sequence(self):
+        """串行启动本地初始化与 master 同步，避免启动期重复扫描 640+ 歌词文件。"""
+        if self._stopping:
+            return
+        await self._initialize_data()
+        if self._stopping:
+            return
+        await self._start_master_data()
 
     async def _start_master_data(self):
         """启动歌曲题库自动同步服务。"""
@@ -1726,9 +2366,9 @@ class GuessLyricsPlugin(Star):
 
     def _save_server_prefs(self):
         try:
-            self.server_prefs_path.write_text(
+            _atomic_write_text(
+                self.server_prefs_path,
                 json.dumps(self.server_prefs, ensure_ascii=False, indent=1),
-                encoding="utf-8",
             )
         except Exception as e:
             logger.warning(f"保存题库服务器偏好失败: {e}")
@@ -1740,8 +2380,18 @@ class GuessLyricsPlugin(Star):
         default = str(self.config.get("default_server", SERVER_JP)).lower()
         return SERVER_SC if default == SERVER_SC else SERVER_JP
 
-    def _on_master_updated(self):
-        """master 数据更新后重建歌名/翻译/别名映射、歌曲管理器与各服曲池。"""
+    def _rebuild_song_manager_from_union(self, union: List[dict]) -> LocalSongManager:
+        self.data_manager.apply_master_songs(union, replace=True)
+        return LocalSongManager(
+            self.lyrics_dir,
+            self.data_manager,
+            self.cloud_jacket_loader,
+        )
+
+    async def _on_master_updated(self):
+        """master 数据更新后在工作线程重建歌名/翻译/别名映射与歌曲管理器。"""
+        if self._stopping:
+            return
         try:
             union: List[dict] = []
             seen: set = set()
@@ -1752,23 +2402,23 @@ class GuessLyricsPlugin(Star):
                         union.append(song)
             if not union:
                 return
-            self.data_manager.apply_master_songs(union, replace=True)
-            self.song_manager = LocalSongManager(
-                self.lyrics_dir,
-                self.data_manager,
-                self.cloud_jacket_loader,
-            )
+            song_manager = await asyncio.to_thread(self._rebuild_song_manager_from_union, union)
+            if self._stopping:
+                return
+            self.song_manager = song_manager
             self.data_initialized = True
             logger.info(f"[歌词猜曲] 题库已随 master 数据更新，当前本地可猜歌曲 {len(self.song_manager.songs)} 首。")
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"应用 master 题库数据失败: {e}", exc_info=True)
 
-    def _get_pool_for_session(self, session_id: str) -> List[SongInfo]:
+    def _get_pool_for_session(self, session_id: str, server: Optional[str] = None) -> List[SongInfo]:
         """获取会话当前服务器的曲池（本地 lrc 歌词 ∩ 对应服务器 master 曲目）。"""
-        server = self._server_for_session(session_id)
+        target_server = server or self._server_for_session(session_id)
         if self.song_manager is None:
             return []
-        master_ids = {s.get("id") for s in self.master_data.get_songs(server)}
+        master_ids = {s.get("id") for s in self.master_data.get_songs(target_server)}
         if not master_ids:
             # master 题库未就绪：回退全部本地歌曲
             return self.song_manager.songs
@@ -1792,8 +2442,8 @@ class GuessLyricsPlugin(Star):
             return f"（连接：@{self_id} {command}）"
         display = show or command
         at_text = f"@{self_id} {command}"
-        return template.format(
-            name=command,
+        fmt_kwargs = dict(
+            name=display,
             command=command,
             self_id=self_id,
             at_text=at_text,
@@ -1801,6 +2451,11 @@ class GuessLyricsPlugin(Star):
             encoded_name=quote(display, safe=""),
             encoded_at_text=quote(at_text, safe=""),
         )
+        try:
+            return template.format(**fmt_kwargs)
+        except (KeyError, ValueError, IndexError) as e:
+            logger.warning(f"connect_link_template 模板格式无效，已回退默认模板: {e}")
+            return DEFAULT_CONNECT_TEMPLATE.format(**fmt_kwargs)
 
     def _get_official_connect_id(self, event: AstrMessageEvent) -> str:
         """返回官机连接模板的兼容 ID；默认 qqbot-cmd-input 不依赖该值。"""
@@ -1854,6 +2509,15 @@ class GuessLyricsPlugin(Star):
 
     async def _switch_server(self, event: AstrMessageEvent, server: str):
         """切换当前会话的题库服务器。"""
+        if not self._is_group_allowed(event):
+            reject_msg = self._get_whitelist_reject_message()
+            if reject_msg:
+                await event.send(event.plain_result(reject_msg))
+            return
+        user_id, _ = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, user_id):
+            await event.send(event.plain_result("抱歉，你已被禁止使用此功能 😔"))
+            return
         session_id = event.unified_msg_origin
         if session_id in self.active_game_sessions:
             await event.send(event.plain_result("本局游戏还在进行中，结束后再切换题库服务器吧。"))
@@ -1863,8 +2527,8 @@ class GuessLyricsPlugin(Star):
             await event.send(event.plain_result(f"当前题库已经是{SERVER_LABELS[server]}题库了。"))
             return
         self.server_prefs[session_id] = server
-        self._save_server_prefs()
-        count = len(self._get_pool_for_session(session_id))
+        await asyncio.to_thread(self._save_server_prefs)
+        count = len(self._get_pool_for_session(session_id, server=server))
         version = self.master_data.get_version(server)
         await event.send(
             event.plain_result(
@@ -1888,16 +2552,17 @@ class GuessLyricsPlugin(Star):
         return self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
 
     def _is_bound_qq_sender(self, event: AstrMessageEvent, user_id: str) -> bool:
-        """判断官机事件是否已被中央绑定插件替换为绑定 QQ。"""
-        getter = getattr(event, "get_extra", None)
-        if callable(getter):
-            try:
-                openid = str(getter("mzkbot_openid") or "").strip()
-            except Exception:
-                openid = ""
-            if openid:
-                return openid != user_id
+        """判断官机事件是否已被中央绑定插件替换为绑定 QQ（openid 大小写不敏感）。"""
+        openid = self._get_event_openid(event)
+        if openid:
+            return openid.casefold() != str(user_id).strip().casefold()
         return self.db.count_qq_bindings(user_id) > 0
+
+    async def _is_bound_qq_sender_async(self, event: AstrMessageEvent, user_id: str) -> bool:
+        openid = self._get_event_openid(event)
+        if openid:
+            return openid.casefold() != str(user_id).strip().casefold()
+        return await asyncio.to_thread(self.db.count_qq_bindings, user_id) > 0
 
     def _get_account_identity(self, event: AstrMessageEvent) -> tuple[str, str]:
         platform_name = self._get_event_platform_name(event)
@@ -1907,6 +2572,23 @@ class GuessLyricsPlugin(Star):
         ):
             return raw_user_id, DEFAULT_PLATFORM_NAME
         resolved_user_id = self.db.resolve_user_id(platform_name, raw_user_id)
+        if resolved_user_id != raw_user_id:
+            return str(resolved_user_id), DEFAULT_PLATFORM_NAME
+        return raw_user_id, platform_name
+
+    async def _get_account_identity_async(self, event: AstrMessageEvent) -> tuple[str, str]:
+        """异步解析账号身份，避免在事件循环上直接执行 SQLite 查询。"""
+        platform_name = self._get_event_platform_name(event)
+        raw_user_id = str(event.get_sender_id())
+        if platform_name == OFFICIAL_PLATFORM_NAME and await self._is_bound_qq_sender_async(
+            event, raw_user_id
+        ):
+            return raw_user_id, DEFAULT_PLATFORM_NAME
+        if platform_name not in OFFICIAL_PLATFORM_NAMES:
+            return raw_user_id, platform_name
+        resolved_user_id = await asyncio.to_thread(
+            self.db.resolve_user_id, platform_name, raw_user_id
+        )
         if resolved_user_id != raw_user_id:
             return str(resolved_user_id), DEFAULT_PLATFORM_NAME
         return raw_user_id, platform_name
@@ -1924,14 +2606,14 @@ class GuessLyricsPlugin(Star):
 
     def _is_event_user_blacklisted(self, event: AstrMessageEvent, canonical_user_id: Optional[str] = None) -> bool:
         # per_user_replace 之后 sender 是绑定 QQ，原始 openid 只在 extra 里，
-        # 黑名单里写 openid 时必须一起查，否则拉黑无效。
-        candidate_ids = {str(event.get_sender_id())}
+        # 黑名单里写 openid 时必须一起查且做大小写归一化，否则拉黑无效。
+        candidate_ids = {str(event.get_sender_id()).strip().casefold()}
         if canonical_user_id is not None:
-            candidate_ids.add(str(canonical_user_id))
+            candidate_ids.add(str(canonical_user_id).strip().casefold())
         openid = self._get_event_openid(event)
         if openid:
-            candidate_ids.add(openid)
-        return any(self._is_user_blacklisted(uid) for uid in candidate_ids)
+            candidate_ids.add(openid.strip().casefold())
+        return any(cid and self._is_user_blacklisted(cid) for cid in candidate_ids)
 
     def _ensure_directories(self):
         """确保必要的目录存在"""
@@ -1941,13 +2623,17 @@ class GuessLyricsPlugin(Star):
         os.makedirs(self.local_data_dir, exist_ok=True)
     
     async def _initialize_data(self):
-        """初始化数据"""
+        """初始化数据（将歌词目录扫描移出事件循环）"""
         try:
-            self.song_manager = LocalSongManager(
-                self.lyrics_dir, 
+            song_manager = await asyncio.to_thread(
+                LocalSongManager,
+                self.lyrics_dir,
                 self.data_manager,
-                self.cloud_jacket_loader
+                self.cloud_jacket_loader,
             )
+            if self._stopping:
+                return
+            self.song_manager = song_manager
             logger.info(
                 f"Data initialization complete. "
                 f"{len(self.data_manager.cn_map)} translations, "
@@ -1965,24 +2651,29 @@ class GuessLyricsPlugin(Star):
         now = time.time()
         try:
             for file_path in self.output_dir.iterdir():
-                if file_path.is_file() and (now - file_path.stat().st_mtime) > Config.MAX_AGE_SECONDS:
-                    file_path.unlink()
+                try:
+                    if file_path.is_file() and (now - file_path.stat().st_mtime) > Config.MAX_AGE_SECONDS:
+                        file_path.unlink(missing_ok=True)
+                except OSError as e:
+                    logger.debug(f"Cleanup single file skipped ({file_path}): {e}")
         except OSError as e:
             logger.error(f"Cleanup error: {e}")
     
     async def _periodic_cleanup(self):
         """定期清理任务"""
-        while True:
+        while not self._stopping:
             await asyncio.sleep(Config.CLEANUP_INTERVAL)
-            self._cleanup_output_dir()
+            if self._stopping:
+                break
+            await asyncio.to_thread(self._cleanup_output_dir)
     
     def _is_group_allowed(self, event: AstrMessageEvent) -> bool:
         """检查群组是否在白名单中"""
-        whitelist = {str(x) for x in self.config.get("group_whitelist", [])}
+        whitelist = {str(x).strip() for x in self.config.get("group_whitelist", []) if str(x).strip()}
         if not whitelist:
             return True
         group_id = event.get_group_id()
-        return bool(group_id and str(group_id) in whitelist)
+        return bool(group_id and str(group_id).strip() in whitelist)
 
     def _get_whitelist_reject_message(self) -> Optional[str]:
         """获取白名单拒绝提示信息"""
@@ -1992,21 +2683,34 @@ class GuessLyricsPlugin(Star):
         return None
     
     def _is_user_blacklisted(self, user_id: str) -> bool:
-        """检查用户是否在黑名单中"""
-        return str(user_id) in {str(x) for x in self.config.get("blacklist", [])}
+        """检查用户是否在黑名单中（大小写不敏感，兼容 openid）。"""
+        target = str(user_id).strip().casefold()
+        if not target:
+            return False
+        blacklist = {str(x).strip().casefold() for x in self.config.get("blacklist", []) if str(x).strip()}
+        return target in blacklist
     
     def _is_super_user(self, user_id: str) -> bool:
-        """检查是否为超级用户"""
-        super_users = {str(x) for x in self.config.get("super_users", [])}
+        """检查是否为超级用户（大小写不敏感，兼容 openid）。"""
+        target = str(user_id).strip().casefold()
+        if not target:
+            return False
+        super_users = {str(x).strip().casefold() for x in self.config.get("super_users", []) if str(x).strip()}
         if not super_users:
             return False
-        return str(user_id) in super_users
+        return target in super_users
 
     def _is_event_super_user(self, event: AstrMessageEvent) -> bool:
         """超级用户判定：绑定 QQ、规范化 ID、原始 openid 任一命中即可。"""
-        candidate_ids = {str(event.get_sender_id()), self._get_event_openid(event)}
+        candidate_ids = {str(event.get_sender_id()).strip().casefold(), self._get_event_openid(event).strip().casefold()}
         canonical_user_id, _ = self._get_account_identity(event)
-        candidate_ids.add(str(canonical_user_id))
+        candidate_ids.add(str(canonical_user_id).strip().casefold())
+        return any(cid and self._is_super_user(cid) for cid in candidate_ids)
+
+    async def _is_event_super_user_async(self, event: AstrMessageEvent) -> bool:
+        candidate_ids = {str(event.get_sender_id()).strip().casefold(), self._get_event_openid(event).strip().casefold()}
+        canonical_user_id, _ = await self._get_account_identity_async(event)
+        candidate_ids.add(str(canonical_user_id).strip().casefold())
         return any(cid and self._is_super_user(cid) for cid in candidate_ids)
     
     def _get_cooldown_remaining(self, session_id: str) -> float:
@@ -2016,11 +2720,26 @@ class GuessLyricsPlugin(Star):
         return max(0, cooldown - (time.time() - last_end_time))
     
     async def _get_session_lock(self, session_id: str) -> asyncio.Lock:
-        """线程安全地获取会话锁"""
+        """线程安全地获取会话锁（从不弹出正在使用/被等待的锁）。"""
         async with self._lock_creation_lock:
-            if session_id not in self.session_locks:
-                self.session_locks[session_id] = asyncio.Lock()
-            return self.session_locks[session_id]
+            lock = self.session_locks.get(session_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self.session_locks[session_id] = lock
+            return lock
+
+    async def _maybe_cleanup_session_lock(self, session_id: str) -> None:
+        """仅在锁空闲且无活跃/自动会话且无等待协程时释放锁，避免破坏互斥性。"""
+        async with self._lock_creation_lock:
+            if session_id in self.active_game_sessions or session_id in self.auto_sessions:
+                return
+            lock = self.session_locks.get(session_id)
+            if lock is None or lock.locked():
+                return
+            waiters = getattr(lock, "_waiters", None)
+            if waiters and any(not w.cancelled() for w in waiters):
+                return
+            self.session_locks.pop(session_id, None)
     
     async def _record_game_result(
         self,
@@ -2094,8 +2813,173 @@ class GuessLyricsPlugin(Star):
 
         return lyrics[start_index:start_index + count]
     
+    async def _wait_for_round_answers(
+        self,
+        event: AstrMessageEvent,
+        session_id: str,
+        game_session: GameSession,
+        timeout_seconds: float,
+        max_attempts_per_player: int,
+        max_attempts_total: int,
+        reward_valid_time: float,
+    ) -> dict:
+        """运行单轮答题 waiter，隔离闭包变量并保证奖励计时任务在结束时被取消。"""
+        option_count = len(game_session.game_data.options)
+        correct_index = game_session.game_data.correct_index + 1
+
+        answered_correctly = False
+        final_answer_user_id = None
+        final_answer_user_name = None
+        final_answer_platform_name = None
+        final_answer_index = None
+        all_answers_history: List[dict] = []
+        winners_list: List[dict] = []
+        first_correct_time: Optional[float] = None
+        quit_ended_round = False
+        reward_task: Optional[asyncio.Task] = None
+
+        @session_waiter(timeout=timeout_seconds)
+        async def answer_waiter(controller: SessionController, answer_event: AstrMessageEvent):
+            nonlocal answered_correctly, final_answer_user_id, final_answer_user_name
+            nonlocal final_answer_platform_name, final_answer_index
+            nonlocal first_correct_time, quit_ended_round, reward_task
+
+            answer_user_id, answer_platform_name = await self._get_account_identity_async(answer_event)
+            if self._is_event_user_blacklisted(answer_event, answer_user_id):
+                return
+            answer_text = _strip_optional_prefix(answer_event.message_str or "")
+
+            # 仅退出本局：支持「仅退出本局」、「退出本局」；若非自动模式，发送「退出」也视为退出本局
+            if answer_text in ("仅退出本局", "退出本局") or (
+                answer_text == "退出" and session_id not in self.auto_sessions
+            ):
+                quit_ended_round = True
+                controller.stop()
+                return
+
+            # 退出自动模式：任何时候可触发，本局继续、自动模式停止
+            if answer_text in ("退出自动模式", "退出") and session_id in self.auto_sessions:
+                self.auto_sessions.discard(session_id)
+                if session_id in self.auto_stop_events:
+                    self.auto_stop_events[session_id].set()
+                try:
+                    await answer_event.send(
+                        answer_event.plain_result("已退出自动模式，本局结束后将不再自动开局。")
+                    )
+                except Exception as e:
+                    logger.warning(f"发送退出自动模式确认失败: {e}")
+                return
+
+            if not (answer_text.isascii() and answer_text.isdigit()):
+                return
+
+            selected_num = int(answer_text)
+            if not (1 <= selected_num <= option_count):
+                return
+
+            answer_key = (answer_user_id, answer_platform_name)
+            player_current_attempts = game_session.player_attempts.get(answer_key, 0)
+            if player_current_attempts >= max_attempts_per_player:
+                return
+
+            # 尚未有人答对时才按全局作答次数上限提前结束；奖励窗口期间放行后续玩家抢答
+            if not answered_correctly and game_session.total_attempts >= max_attempts_total:
+                controller.stop()
+                return
+
+            game_session.total_attempts += 1
+            game_session.player_attempts[answer_key] = player_current_attempts + 1
+
+            all_answers_history.append({
+                'user_id': answer_user_id,
+                'platform_name': answer_platform_name,
+                'user_name': answer_event.get_sender_name(),
+                'selected_num': selected_num,
+                'attempt_number': game_session.total_attempts,
+            })
+
+            if selected_num == correct_index:
+                current_time = time.time()
+
+                if not answered_correctly:
+                    answered_correctly = True
+                    final_answer_user_id = answer_user_id
+                    final_answer_user_name = answer_event.get_sender_name()
+                    final_answer_platform_name = answer_platform_name
+                    final_answer_index = selected_num
+                    first_correct_time = current_time
+                    winners_list.append({
+                        'user_id': answer_user_id,
+                        'platform_name': answer_platform_name,
+                        'user_name': answer_event.get_sender_name(),
+                        'answer_time': current_time,
+                        'is_first': True,
+                    })
+
+                    if reward_valid_time > 0:
+                        logger.info(
+                            f"[歌词猜曲] 第一个答对者: {final_answer_user_name}，启动{reward_valid_time}秒奖励有效时间"
+                        )
+
+                        async def stop_after_delay():
+                            await asyncio.sleep(reward_valid_time)
+                            controller.stop()
+
+                        reward_task = self._track_task(asyncio.create_task(stop_after_delay()))
+                    else:
+                        controller.stop()
+                else:
+                    time_since_first_correct = current_time - (first_correct_time or current_time)
+                    if reward_valid_time > 0 and time_since_first_correct <= reward_valid_time:
+                        if not any(
+                            w['user_id'] == answer_user_id
+                            and w.get('platform_name') == answer_platform_name
+                            for w in winners_list
+                        ):
+                            winners_list.append({
+                                'user_id': answer_user_id,
+                                'platform_name': answer_platform_name,
+                                'user_name': answer_event.get_sender_name(),
+                                'answer_time': current_time,
+                                'is_first': False,
+                            })
+                            logger.info(
+                                f"[歌词猜曲] 奖励有效时间内额外答对: {answer_event.get_sender_name()} (+{time_since_first_correct:.2f}s)"
+                            )
+            elif not answered_correctly and game_session.total_attempts >= max_attempts_total:
+                controller.stop()
+
+        try:
+            await answer_waiter(event, session_filter=NonAnswerSkipFilter(max_option=option_count))
+        except (TimeoutError, asyncio.TimeoutError):
+            game_session.game_ended_by_timeout = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[歌词猜曲] 答题等待器异常: {e}", exc_info=True)
+        finally:
+            if reward_task is not None and not reward_task.done():
+                reward_task.cancel()
+                try:
+                    await reward_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        return {
+            "answered_correctly": answered_correctly,
+            "final_answer_user_id": final_answer_user_id,
+            "final_answer_user_name": final_answer_user_name,
+            "final_answer_platform_name": final_answer_platform_name,
+            "final_answer_index": final_answer_index,
+            "all_answers_history": all_answers_history,
+            "winners_list": winners_list,
+            "quit_ended_round": quit_ended_round,
+        }
+
     async def _run_game_impl(self, event: AstrMessageEvent, auto_mode: bool = False):
         """歌词猜曲游戏核心逻辑"""
+        if self._stopping:
+            return
         if not self.data_initialized:
             yield event.plain_result("数据正在初始化中，请稍后再试...")
             return
@@ -2106,541 +2990,435 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        user_id, platform_name = self._get_account_identity(event)
+        user_id, platform_name = await self._get_account_identity_async(event)
         if self._is_event_user_blacklisted(event, user_id):
             yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
             return
         
         session_id = event.unified_msg_origin
-        round_server = self._server_for_session(session_id)
         is_official_round = self._get_event_platform_name(event) == OFFICIAL_PLATFORM_NAME
         first_round = True
         no_answer_streak = 0
         
-        while True:
-            session_lock = await self._get_session_lock(session_id)
-            
-            async with session_lock:
-                if session_id in self.active_game_sessions:
-                    if first_round:
-                        yield event.plain_result("当前已经有一个游戏在进行中啦~ 等它结束后再来玩吧！")
-                        return
-                    else:
+        try:
+            while not self._stopping:
+                session_lock = await self._get_session_lock(session_id)
+                
+                async with session_lock:
+                    if self._stopping:
+                        break
+                    if session_id in self.active_game_sessions:
+                        if first_round:
+                            yield event.plain_result("当前已经有一个游戏在进行中啦~ 等它结束后再来玩吧！")
+                            return
                         yield event.plain_result("检测到有人开始了新游戏，自动模式已停止。")
                         break
-                
-                if not first_round and not auto_mode:
-                    break
-                
-                # 冷却检查：自动模式下跳过（每轮之间由自动模式自己控制间隔）
-                if not auto_mode or first_round:
-                    cooldown_remaining = self._get_cooldown_remaining(session_id)
-                    if cooldown_remaining > 0:
-                        time_display = f"{cooldown_remaining:.1f}" if cooldown_remaining < 1 else str(int(cooldown_remaining))
-                        yield event.plain_result(f"让我们休息一下吧！{time_display}秒后再来玩哦~ 😊")
+                    if not auto_mode and session_id in self.auto_sessions:
+                        yield event.plain_result("当前已经有一个自动模式在进行中啦~ 等它结束后再来玩吧！")
                         return
-                
-                daily_limit = self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT)
-                if not await asyncio.to_thread(
-                    self.db.can_play_today, user_id, daily_limit, platform_name
-                ):
-                    if auto_mode:
-                        yield event.plain_result(f"今天的游戏次数已经用完啦~ 自动模式已停止！每天最多可以玩{daily_limit}次哦~ ✨")
+                    if not first_round and (not auto_mode or session_id not in self.auto_sessions):
                         break
-                    else:
+                    
+                    # 冷却检查：自动模式下跳过（每轮之间由自动模式自己控制间隔）
+                    if not auto_mode or first_round:
+                        cooldown_remaining = self._get_cooldown_remaining(session_id)
+                        if cooldown_remaining > 0:
+                            time_display = f"{cooldown_remaining:.1f}" if cooldown_remaining < 1 else str(int(cooldown_remaining))
+                            yield event.plain_result(f"让我们休息一下吧！{time_display}秒后再来玩哦~ 😊")
+                            return
+                    
+                    daily_limit = int(self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT))
+                    if not await asyncio.to_thread(
+                        self.db.can_play_today, user_id, daily_limit, platform_name
+                    ):
+                        if auto_mode:
+                            yield event.plain_result(f"今天的游戏次数已经用完啦~ 自动模式已停止！每天最多可以玩{daily_limit}次哦~ ✨")
+                            break
                         yield event.plain_result(f"今天的游戏次数已经用完啦~ 明天再来玩吧！每天最多可以玩{daily_limit}次哦~ ✨")
                         return
+                    
+                    self.active_game_sessions.add(session_id)
                 
-                self.active_game_sessions.add(session_id)
-            
-            try:
-                game_data = self.start_new_game(self._get_pool_for_session(session_id))
-                if not game_data:
-                    yield event.plain_result("开始游戏失败，可能存在歌词文件损坏或格式不正确，请联系管理员检查日志。")
-                    break
-                
-                max_attempts_per_player = max(1, int(self.config.get("max_attempts_per_player", 1)))
-                max_attempts_total = max(1, int(self.config.get("max_attempts_total", 5)))
-                lyrics_display_mode = str(self.config.get("lyrics_display_mode", "image")).lower()
-                
-                if lyrics_display_mode not in ["image", "text"]:
-                    logger.warning(f"Invalid lyrics_display_mode '{lyrics_display_mode}', defaulting to 'image'")
-                    lyrics_display_mode = "image"
-                
-                async def load_single_jacket(opt):
-                    """加载单个曲绘"""
-                    jacket_img = await asyncio.to_thread(
-                        self.song_manager.get_jacket_image, opt, round_server
+                answered_correctly = False
+                all_answers_history: List[dict] = []
+                round_send_failed = False
+
+                try:
+                    round_server = self._server_for_session(session_id)
+                    pool = self._get_pool_for_session(session_id, server=round_server)
+                    game_data = await asyncio.to_thread(self.start_new_game, pool)
+                    if not game_data:
+                        yield event.plain_result("开始游戏失败，可能存在歌词文件损坏或格式不正确，请联系管理员检查日志。")
+                        break
+                    
+                    max_attempts_per_player = max(1, int(self.config.get("max_attempts_per_player", 1)))
+                    max_attempts_total = max(1, int(self.config.get("max_attempts_total", 5)))
+                    lyrics_display_mode = str(self.config.get("lyrics_display_mode", "image")).lower()
+                    
+                    if lyrics_display_mode not in ("image", "text"):
+                        logger.warning(f"Invalid lyrics_display_mode '{lyrics_display_mode}', defaulting to 'image'")
+                        lyrics_display_mode = "image"
+                    
+                    async def load_single_jacket(opt: SongInfo, server: str = round_server) -> Optional[str]:
+                        """直接复用曲绘磁盘缓存，避免每局额外重编码 10 张临时 PNG。"""
+                        cached_path = await self.song_manager.ensure_jacket_cached_async(
+                            opt, server
+                        )
+                        return str(cached_path) if cached_path else None
+                    
+                    jacket_tasks = [load_single_jacket(opt) for opt in game_data.options]
+                    try:
+                        raw_jacket_paths = await asyncio.wait_for(
+                            asyncio.gather(*jacket_tasks, return_exceptions=True),
+                            timeout=25.0,
+                        )
+                    except (TimeoutError, asyncio.TimeoutError):
+                        logger.warning("[歌词猜曲] 曲绘并发加载超时，将使用无封面占位继续生成选项图。")
+                        raw_jacket_paths = [None] * len(game_data.options)
+                    jacket_paths = [
+                        p if isinstance(p, str) else None for p in raw_jacket_paths
+                    ]
+                    
+                    options_with_images = [
+                        (i + 1, opt.cn_title, opt.original_name, jacket_paths[i])
+                        for i, opt in enumerate(game_data.options)
+                    ]
+                    
+                    options_img = await asyncio.to_thread(
+                        self.image_generator.create_options_image, options_with_images
                     )
-                    if jacket_img:
-                        temp_path = self.output_dir / f"temp_jacket_{opt.music_id}_{time.time_ns()}.png"
-                        try:
-                            await asyncio.to_thread(jacket_img.save, temp_path)
-                            return str(temp_path)
-                        finally:
-                            jacket_img.close()
-                    return None
-                
-                jacket_tasks = [load_single_jacket(opt) for opt in game_data.options]
-                jacket_paths = await asyncio.gather(*jacket_tasks)
-                
-                options_with_images = [
-                    (i + 1, opt.cn_title, opt.original_name, jacket_paths[i])
-                    for i, opt in enumerate(game_data.options)
-                ]
-                
-                options_img = await asyncio.to_thread(
-                    self.image_generator.create_options_image, options_with_images
-                )
-                if not options_img:
-                    yield event.plain_result("生成选项图片时出错，请稍后再试。")
-                    break
-                
-                options_img_path = await asyncio.to_thread(
-                    self.image_generator.save_image, options_img, self.output_dir, "options"
-                )
-                options_img.close()
-                
-                if not options_img_path:
-                    yield event.plain_result("保存图片时出错，请稍后再试。")
-                    break
-                
-                correct_display_name = self.song_manager.get_display_name(game_data.correct_song)
-                logger.info(f"[歌词猜曲插件] 新游戏开始. 答案: {correct_display_name}, 模式: {lyrics_display_mode}, 自动模式: {auto_mode}")
-                
-                game_session = GameSession(game_data=game_data)
-                self.game_sessions[session_id] = game_session
-                
-                timeout_seconds = self.config.get("answer_timeout", Config.DEFAULT_TIMEOUT)
-                
-                await asyncio.to_thread(
-                    self.db.update_user_play,
-                    user_id,
-                    event.get_sender_name(),
-                    platform_name,
-                )
-                
-                intro_tail = (
-                    f"每位玩家最多可回答{max_attempts_per_player}次，全局共{max_attempts_total}次机会\n\n"
-                )
-                in_auto_mode = session_id in self.auto_sessions
-                official_self_id = self._get_official_connect_id(event) if is_official_round else ""
-                if is_official_round:
-                    if in_auto_mode:
-                        quit_tail = (
-                            "\n"
-                            + self._build_connect_link(" ", official_self_id, show="点击回答")
-                            + "  "
-                            + self._build_connect_link("退出本局", official_self_id)
-                            + "  "
-                            + self._build_connect_link("退出自动模式", official_self_id)
+                    if not options_img:
+                        yield event.plain_result("生成选项图片时出错，请稍后再试。")
+                        break
+                    
+                    try:
+                        options_img_path = await asyncio.to_thread(
+                            self.image_generator.save_image, options_img, self.output_dir, "options"
                         )
-                    else:
-                        quit_tail = (
-                            "\n"
-                            + self._build_connect_link(" ", official_self_id, show="点击回答")
-                            + "  "
-                            + self._build_connect_link("退出本局", official_self_id)
-                        )
-                elif in_auto_mode:
-                    quit_tail = "\n发送「退出」可结束自动模式，发送「退出本局」可提前结束这一局。"
-                else:
-                    quit_tail = "\n发送「退出本局」可提前结束这一局。"
-                if is_official_round:
-                    if lyrics_display_mode == "text":
-                        lyrics_text = "\n".join(game_data.lyrics_snippet)
-                        intro_text = (
-                            f"请在{timeout_seconds}秒内输入数字(1-10)选择正确答案~\n"
-                            f"{intro_tail}"
-                            f"【歌词片段】\n{lyrics_text}\n\n"
-                            f"{quit_tail}"
-                        )
-                        try:
-                            await self._send_markdown_text(event, intro_text)
-                            yield event.chain_result([
-                                Comp.Image(file=options_img_path)
-                            ])
-                        except Exception as e:
-                            logger.error(f"发送开局消息失败: {e}", exc_info=True)
-                            yield event.plain_result("发送开局消息时出错，游戏中断。")
-                            break
-                    else:
+                    finally:
+                        options_img.close()
+                    
+                    if not options_img_path:
+                        yield event.plain_result("保存图片时出错，请稍后再试。")
+                        break
+                    
+                    lyrics_img_path: Optional[str] = None
+                    if lyrics_display_mode == "image":
                         lyrics_img = await asyncio.to_thread(
                             self.image_generator.create_lyrics_image, game_data.lyrics_snippet
                         )
                         if not lyrics_img:
                             yield event.plain_result("生成歌词图片时出错，请稍后再试。")
                             break
-
-                        lyrics_img_path = await asyncio.to_thread(
-                            self.image_generator.save_image, lyrics_img, self.output_dir, "lyrics"
-                        )
-                        lyrics_img.close()
+                        try:
+                            lyrics_img_path = await asyncio.to_thread(
+                                self.image_generator.save_image, lyrics_img, self.output_dir, "lyrics"
+                            )
+                        finally:
+                            lyrics_img.close()
                         if not lyrics_img_path:
                             yield event.plain_result("保存图片时出错，请稍后再试。")
                             break
 
+                    daily_limit = int(self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT))
+                    consumed = await asyncio.to_thread(
+                        self.db.consume_daily_play,
+                        user_id,
+                        event.get_sender_name(),
+                        daily_limit,
+                        platform_name,
+                    )
+                    if not consumed:
+                        if auto_mode:
+                            yield event.plain_result(f"今天的游戏次数已经用完啦~ 自动模式已停止！每天最多可以玩{daily_limit}次哦~ ✨")
+                        else:
+                            yield event.plain_result(f"今天的游戏次数已经用完啦~ 明天再来玩吧！每天最多可以玩{daily_limit}次哦~ ✨")
+                        break
+
+                    correct_display_name = self.song_manager.get_display_name(game_data.correct_song)
+                    logger.info(f"[歌词猜曲插件] 新游戏开始. 答案: {correct_display_name}, 模式: {lyrics_display_mode}, 自动模式: {auto_mode}")
+                    
+                    game_session = GameSession(game_data=game_data)
+                    self.game_sessions[session_id] = game_session
+                    
+                    timeout_seconds = max(5, int(self.config.get("answer_timeout", Config.DEFAULT_TIMEOUT)))
+                    option_count = len(game_data.options)
+                    
+                    intro_tail = (
+                        f"每位玩家最多可回答{max_attempts_per_player}次，全局共{max_attempts_total}次机会\n\n"
+                    )
+                    in_auto_mode = session_id in self.auto_sessions
+                    official_self_id = self._get_official_connect_id(event) if is_official_round else ""
+                    if is_official_round:
+                        if in_auto_mode:
+                            quit_tail = (
+                                "\n"
+                                + self._build_connect_link(" ", official_self_id, show="点击回答")
+                                + "  "
+                                + self._build_connect_link("退出本局", official_self_id)
+                                + "  "
+                                + self._build_connect_link("退出自动模式", official_self_id)
+                            )
+                        else:
+                            quit_tail = (
+                                "\n"
+                                + self._build_connect_link(" ", official_self_id, show="点击回答")
+                                + "  "
+                                + self._build_connect_link("退出本局", official_self_id)
+                            )
+                    elif in_auto_mode:
+                        quit_tail = "\n发送「退出」可结束自动模式，发送「退出本局」可提前结束这一局。"
+                    else:
+                        quit_tail = "\n发送「退出本局」可提前结束这一局。"
+
+                    if lyrics_display_mode == "text":
+                        lyrics_text = "\n".join(game_data.lyrics_snippet)
                         intro_text = (
-                            f"请在{timeout_seconds}秒内输入数字(1-10)选择正确答案~\n"
+                            f"请在{timeout_seconds}秒内输入数字(1-{option_count})选择正确答案~\n"
+                            f"{intro_tail}"
+                            f"【歌词片段】\n{lyrics_text}\n\n"
+                            f"{quit_tail}"
+                        )
+                    else:
+                        intro_text = (
+                            f"请在{timeout_seconds}秒内输入数字(1-{option_count})选择正确答案~\n"
                             f"{intro_tail}"
                             f"歌词片段：\n"
                             f"{quit_tail}"
                         )
+
+                    if is_official_round:
                         try:
                             await self._send_markdown_text(event, intro_text)
-                            yield event.chain_result([
-                                Comp.Image(file=lyrics_img_path),
-                                Comp.Image(file=options_img_path)
-                            ])
                         except Exception as e:
                             logger.error(f"发送开局消息失败: {e}", exc_info=True)
+                            await asyncio.to_thread(self.db.refund_daily_play, user_id, platform_name)
+                            round_send_failed = True
                             yield event.plain_result("发送开局消息时出错，游戏中断。")
                             break
-                elif lyrics_display_mode == "text":
-                    lyrics_text = "\n".join(game_data.lyrics_snippet)
-                    intro_text = (
-                        f"请在{timeout_seconds}秒内输入数字(1-10)选择正确答案~\n"
-                        f"{intro_tail}"
-                        f"【歌词片段】\n{lyrics_text}\n\n"
-                        f"{quit_tail}"
+                        if lyrics_display_mode == "text":
+                            yield event.chain_result([Comp.Image(file=options_img_path)])
+                        else:
+                            yield event.chain_result([
+                                Comp.Image(file=lyrics_img_path),
+                                Comp.Image(file=options_img_path),
+                            ])
+                    elif lyrics_display_mode == "text":
+                        yield event.chain_result([
+                            Comp.Plain(intro_text),
+                            Comp.Image(file=options_img_path),
+                        ])
+                    else:
+                        yield event.chain_result([
+                            Comp.Plain(intro_text),
+                            Comp.Image(file=lyrics_img_path),
+                            Comp.Image(file=options_img_path),
+                        ])
+
+                    reward_valid_time = max(0, int(self.config.get("reward_valid_time", 0)))
+                    logger.info(f"[歌词猜曲] 奖励有效时间配置: {reward_valid_time}秒")
+
+                    outcome = await self._wait_for_round_answers(
+                        event=event,
+                        session_id=session_id,
+                        game_session=game_session,
+                        timeout_seconds=timeout_seconds,
+                        max_attempts_per_player=max_attempts_per_player,
+                        max_attempts_total=max_attempts_total,
+                        reward_valid_time=reward_valid_time,
                     )
+                    answered_correctly = outcome["answered_correctly"]
+                    final_answer_user_id = outcome["final_answer_user_id"]
+                    final_answer_user_name = outcome["final_answer_user_name"]
+                    final_answer_platform_name = outcome["final_answer_platform_name"]
+                    all_answers_history = outcome["all_answers_history"]
+                    winners_list = outcome["winners_list"]
+                    quit_ended_round = outcome["quit_ended_round"]
 
-                    yield event.chain_result([
-                        Comp.Plain(intro_text),
-                        Comp.Image(file=options_img_path)
-                    ])
-                else:
-                    lyrics_img = await asyncio.to_thread(
-                        self.image_generator.create_lyrics_image, game_data.lyrics_snippet
-                    )
-                    if not lyrics_img:
-                        yield event.plain_result("生成歌词图片时出错，请稍后再试。")
-                        break
-
-                    lyrics_img_path = self.image_generator.save_image(lyrics_img, self.output_dir, "lyrics")
-                    if not lyrics_img_path:
-                        yield event.plain_result("保存图片时出错，请稍后再试。")
-                        break
-
-                    intro_text = (
-                        f"请在{timeout_seconds}秒内输入数字(1-10)选择正确答案~\n"
-                        f"{intro_tail}"
-                        f"歌词片段：\n"
-                        f"{quit_tail}"
-                    )
-
-                    yield event.chain_result([
-                        Comp.Plain(intro_text),
-                        Comp.Image(file=lyrics_img_path),
-                        Comp.Image(file=options_img_path)
-                    ])
-                answered_correctly = False
-                final_answer_user_id = None
-                final_answer_user_name = None
-                final_answer_platform_name = None
-                final_answer_index = None
-                all_answers_history = []
-                winners_list = []
-                first_correct_time = None
-                reward_valid_time = self.config.get("reward_valid_time", 0)
-                quit_ended_round = False
-
-                logger.info(f"[歌词猜曲] 奖励有效时间配置: {reward_valid_time}秒")
-
-                @session_waiter(timeout=timeout_seconds)
-                async def answer_waiter(controller: SessionController, answer_event: AstrMessageEvent):
-                    nonlocal answered_correctly, final_answer_user_id, final_answer_user_name, final_answer_platform_name, final_answer_index
-                    nonlocal all_answers_history, first_correct_time, winners_list, quit_ended_round
-
-                    answer_user_id, answer_platform_name = self._get_account_identity(answer_event)
-                    if self._is_event_user_blacklisted(answer_event, answer_user_id):
-                        return
-                    answer_text = answer_event.message_str.strip()
-                    if answer_text.startswith("/"):
-                        # 兼容 "/" 前缀指令别名（如 /退出）
-                        answer_text = answer_text[1:].strip()
-
-                    # 仅退出本局：支持「仅退出本局」、「退出本局」；若非自动模式，发送「退出」也视为退出本局
-                    if answer_text in ["仅退出本局", "退出本局"] or (answer_text == "退出" and session_id not in self.auto_sessions):
-                        quit_ended_round = True
-                        controller.stop()
-                        return
-
-                    # 退出自动模式：任何时候可触发，本局继续、自动模式停止
-                    if answer_text in ["退出自动模式", "退出"] and session_id in self.auto_sessions:
-                        self.auto_sessions.discard(session_id)
-                        if session_id in self.auto_stop_events:
-                            self.auto_stop_events[session_id].set()
-                        await answer_event.send(answer_event.plain_result("已退出自动模式，本局结束后将不再自动开局。"))
-                        return
+                    self.last_game_end_time[session_id] = time.time()
                     
-                    if not answer_text.isdigit():
-                        return
-                    
-                    try:
-                        selected_num = int(answer_text)
-                        if not (1 <= selected_num <= 10):
-                            return
-                    except ValueError:
-                        return
-                    
-                    answer_key = (answer_user_id, answer_platform_name)
-                    player_current_attempts = game_session.player_attempts.get(answer_key, 0)
-                    if player_current_attempts >= max_attempts_per_player:
-                        return
-                    
-                    if game_session.total_attempts >= max_attempts_total:
-                        controller.stop()
-                        return
-                    
-                    game_session.total_attempts += 1
-                    game_session.player_attempts[answer_key] = player_current_attempts + 1
-                    
-                    all_answers_history.append({
-                        'user_id': answer_user_id,
-                        'platform_name': answer_platform_name,
-                        'user_name': answer_event.get_sender_name(),
-                        'selected_num': selected_num,
-                        'attempt_number': game_session.total_attempts
-                    })
-                    
+                    correct_name = self.song_manager.get_display_name(game_session.game_data.correct_song)
                     correct_index = game_session.game_data.correct_index + 1
                     
-                    if selected_num == correct_index:
-                        current_time = time.time()
-                        
-                        if not answered_correctly:
-                            answered_correctly = True
-                            final_answer_user_id = answer_user_id
-                            final_answer_user_name = answer_event.get_sender_name()
-                            final_answer_platform_name = answer_platform_name
-                            final_answer_index = selected_num
-                            first_correct_time = current_time
-                            winners_list.append({
-                                'user_id': answer_user_id,
-                                'platform_name': answer_platform_name,
-                                'user_name': answer_event.get_sender_name(),
-                                'answer_time': current_time,
-                                'is_first': True
-                            })
-                            
-                            if reward_valid_time > 0:
-                                logger.info(f"[歌词猜曲] 第一个答对者: {final_answer_user_name}，启动{reward_valid_time}秒奖励有效时间")
-                                async def stop_after_delay():
-                                    await asyncio.sleep(reward_valid_time)
-                                    controller.stop()
-                                self._track_task(asyncio.create_task(stop_after_delay()))
-                            else:
-                                controller.stop()
-                        else:
-                            time_since_first_correct = current_time - first_correct_time
-                            if time_since_first_correct <= reward_valid_time and reward_valid_time > 0:
-                                if not any(
-                                    w['user_id'] == answer_user_id
-                                    and w.get('platform_name') == answer_platform_name
-                                    for w in winners_list
-                                ):
-                                    winners_list.append({
-                                        'user_id': answer_user_id,
-                                        'platform_name': answer_platform_name,
-                                        'user_name': answer_event.get_sender_name(),
-                                        'answer_time': current_time,
-                                        'is_first': False
-                                    })
-                                    logger.info(f"[歌词猜曲] 奖励有效时间内额外答对: {answer_event.get_sender_name()} (+{time_since_first_correct:.2f}s)")
-                    else:
-                        if game_session.total_attempts >= max_attempts_total:
-                            controller.stop()
-                
-                try:
-                    await answer_waiter(event, session_filter=NonAnswerSkipFilter())
-                except TimeoutError:
-                    game_session.game_ended_by_timeout = True
-                
-                self.last_game_end_time[session_id] = time.time()
-                
-                correct_name = self.song_manager.get_display_name(game_session.game_data.correct_song)
-                correct_index = game_session.game_data.correct_index + 1
-                
-                if game_session.game_ended_by_timeout and not answered_correctly:
-                    result_text = f"⏰ 时间到！正确答案是 [{correct_index}] {correct_name}"
-
-                    # 超时局中已提交的作答同样要记为失败尝试，否则正确率统计会虚高
-                    for answer_record in all_answers_history:
-                        await self._record_game_result(
-                            answer_record['user_id'],
-                            answer_record['user_name'],
-                            0,
-                            correct=False,
-                            platform_name=answer_record['platform_name'],
-                        )
-                elif answered_correctly:
-                    if len(winners_list) == 1:
-                        result_text = (
-                            f"🎉 {final_answer_user_name} 答对了！获得1分！\n"
-                            f"正确答案是 [{correct_index}] {correct_name}\n"
-                        )
-                        await self._record_game_result(
-                            final_answer_user_id,
-                            final_answer_user_name,
-                            1,
-                            correct=True,
-                            platform_name=final_answer_platform_name,
-                        )
-                        
+                    if game_session.game_ended_by_timeout and not answered_correctly:
+                        result_text = f"⏰ 时间到！正确答案是 [{correct_index}] {correct_name}"
                         for answer_record in all_answers_history:
-                            if (
-                                answer_record['user_id'], answer_record['platform_name']
-                            ) != (
-                                final_answer_user_id, final_answer_platform_name
-                            ) or answer_record['selected_num'] != correct_index:
-                                await self._record_game_result(
-                                    answer_record['user_id'], 
-                                    answer_record['user_name'], 
-                                    0, 
-                                    correct=False,
-                                    platform_name=answer_record['platform_name'],
-                                )
-                    else:
-                        winner_names = [w['user_name'] for w in winners_list]
-                        result_text = (
-                            f"🎉 恭喜以下玩家答对！每人获得1分！\n"
-                            f"{'、'.join(winner_names)}\n\n"
-                            f"正确答案是 [{correct_index}] {correct_name}"
-                        )
-                        
-                        for winner in winners_list:
                             await self._record_game_result(
-                                winner['user_id'],
-                                winner['user_name'],
+                                answer_record['user_id'],
+                                answer_record['user_name'],
+                                0,
+                                correct=False,
+                                platform_name=answer_record['platform_name'],
+                            )
+                    elif answered_correctly:
+                        if len(winners_list) == 1:
+                            result_text = (
+                                f"🎉 {final_answer_user_name} 答对了！获得1分！\n"
+                                f"正确答案是 [{correct_index}] {correct_name}\n"
+                            )
+                            await self._record_game_result(
+                                final_answer_user_id,
+                                final_answer_user_name,
                                 1,
                                 correct=True,
-                                platform_name=winner['platform_name'],
+                                platform_name=final_answer_platform_name,
                             )
-                        
-                        for answer_record in all_answers_history:
-                            # 只跳过「赢家那条答对的记录」；赢家之前的错误尝试仍要记，
-                            # 否则多赢家局与单赢家局的 attempts 口径不一致（正确率虚高）。
-                            winner_correct_record = (
-                                answer_record.get('selected_num') == correct_index
-                                and any(
-                                    w['user_id'] == answer_record['user_id']
-                                    and w.get('platform_name') == answer_record['platform_name']
-                                    for w in winners_list
-                                )
+                            
+                            for answer_record in all_answers_history:
+                                if (
+                                    answer_record['user_id'], answer_record['platform_name']
+                                ) != (
+                                    final_answer_user_id, final_answer_platform_name
+                                ) or answer_record['selected_num'] != correct_index:
+                                    await self._record_game_result(
+                                        answer_record['user_id'], 
+                                        answer_record['user_name'], 
+                                        0, 
+                                        correct=False,
+                                        platform_name=answer_record['platform_name'],
+                                    )
+                        else:
+                            winner_names = [w['user_name'] for w in winners_list]
+                            result_text = (
+                                f"🎉 恭喜以下玩家答对！每人获得1分！\n"
+                                f"{'、'.join(winner_names)}\n\n"
+                                f"正确答案是 [{correct_index}] {correct_name}"
                             )
-                            if not winner_correct_record:
+                            
+                            for winner in winners_list:
                                 await self._record_game_result(
-                                    answer_record['user_id'],
-                                    answer_record['user_name'],
-                                    0,
-                                    correct=False,
-                                    platform_name=answer_record['platform_name'],
+                                    winner['user_id'],
+                                    winner['user_name'],
+                                    1,
+                                    correct=True,
+                                    platform_name=winner['platform_name'],
                                 )
-                elif quit_ended_round:
-                    result_text = (
-                        f"本局已结束（仅退出本局）\n"
-                        f"正确答案是 [{correct_index}] {correct_name}\n"
-                    )
-
-                    # 退出局中已提交的作答同样要记为失败尝试，否则正确率统计会虚高
-                    for answer_record in all_answers_history:
-                        await self._record_game_result(
-                            answer_record['user_id'],
-                            answer_record['user_name'],
-                            0,
-                            correct=False,
-                            platform_name=answer_record['platform_name'],
+                            
+                            for answer_record in all_answers_history:
+                                winner_correct_record = (
+                                    answer_record.get('selected_num') == correct_index
+                                    and any(
+                                        w['user_id'] == answer_record['user_id']
+                                        and w.get('platform_name') == answer_record['platform_name']
+                                        for w in winners_list
+                                    )
+                                )
+                                if not winner_correct_record:
+                                    await self._record_game_result(
+                                        answer_record['user_id'],
+                                        answer_record['user_name'],
+                                        0,
+                                        correct=False,
+                                        platform_name=answer_record['platform_name'],
+                                    )
+                    elif quit_ended_round:
+                        result_text = (
+                            f"本局已结束（仅退出本局）\n"
+                            f"正确答案是 [{correct_index}] {correct_name}\n"
                         )
-                else:
-                    result_text = (
-                        f"⚠️ 作答次数已全部用尽！\n"
-                        f"正确答案是 [{correct_index}] {correct_name}\n"
-                    )
-
-                    for answer_record in all_answers_history:
-                        await self._record_game_result(
-                            answer_record['user_id'],
-                            answer_record['user_name'],
-                            0,
-                            correct=False,
-                            platform_name=answer_record['platform_name'],
-                        )
-
-                if session_id in self.auto_sessions:
-                    # 自动模式：只显示结果与歌名，随后自动开始下一局，不出现 markdown 按钮
-                    yield event.plain_result(result_text)
-                else:
-                    result_text += "\n" + "\n".join(
-                        self._build_server_footer(event, round_server)
-                    )
-                    if is_official_round:
-                        # 官方机器人以 markdown 渲染结算消息，附切换/绑定/查分/排行榜连接与快捷入口
-                        await self._send_markdown_text(event, result_text)
+                        for answer_record in all_answers_history:
+                            await self._record_game_result(
+                                answer_record['user_id'],
+                                answer_record['user_name'],
+                                0,
+                                correct=False,
+                                platform_name=answer_record['platform_name'],
+                            )
                     else:
+                        result_text = (
+                            f"⚠️ 作答次数已全部用尽！\n"
+                            f"正确答案是 [{correct_index}] {correct_name}\n"
+                        )
+                        for answer_record in all_answers_history:
+                            await self._record_game_result(
+                                answer_record['user_id'],
+                                answer_record['user_name'],
+                                0,
+                                correct=False,
+                                platform_name=answer_record['platform_name'],
+                            )
+
+                    if session_id in self.auto_sessions:
+                        # 自动模式：只显示结果与歌名，随后自动开始下一局，不出现 markdown 按钮
                         yield event.plain_result(result_text)
-                
-                correct_jacket_img = await asyncio.to_thread(
-                    self.song_manager.get_jacket_image, game_session.game_data.correct_song, round_server
-                )
-                if correct_jacket_img:
-                    jacket_path = self.output_dir / f"correct_jacket_{time.time_ns()}.png"
+                    else:
+                        result_text += "\n" + "\n".join(
+                            self._build_server_footer(event, round_server)
+                        )
+                        if is_official_round:
+                            try:
+                                await self._send_markdown_text(event, result_text)
+                            except Exception as e:
+                                logger.error(f"发送官机结算消息失败: {e}", exc_info=True)
+                                round_send_failed = True
+                        else:
+                            yield event.plain_result(result_text)
+                    
                     try:
-                        await asyncio.to_thread(correct_jacket_img.save, jacket_path)
-                    finally:
-                        correct_jacket_img.close()
-                    yield event.image_result(str(jacket_path))
-            
-            finally:
-                self.active_game_sessions.discard(session_id)
-                self.game_sessions.pop(session_id, None)
+                        correct_jacket_path = await asyncio.wait_for(
+                            self.song_manager.ensure_jacket_cached_async(
+                                game_session.game_data.correct_song,
+                                round_server,
+                            ),
+                            timeout=12.0,
+                        )
+                        if correct_jacket_path:
+                            yield event.image_result(str(correct_jacket_path))
+                    except Exception as e:
+                        logger.warning(f"加载或发送正确答案曲绘失败: {e}")
+                
+                finally:
+                    self.active_game_sessions.discard(session_id)
+                    self.game_sessions.pop(session_id, None)
 
-            # 判断是否继续自动模式
-            if not auto_mode:
-                break
-            
-            if session_id not in self.auto_sessions:
-                break
+                # 判断是否继续自动模式
+                if not auto_mode or round_send_failed or self._stopping:
+                    break
+                
+                if session_id not in self.auto_sessions:
+                    break
 
-            # 更新连续无人作答计数：只要本局有人作答（无论对错）就不算无人作答
-            if answered_correctly or all_answers_history:
-                no_answer_streak = 0
-            else:
-                no_answer_streak += 1
+                # 更新连续无人作答计数：只要本局有人作答（无论对错）就不算无人作答
+                if answered_correctly or all_answers_history:
+                    no_answer_streak = 0
+                else:
+                    no_answer_streak += 1
 
-            if no_answer_streak >= 3:
-                yield event.plain_result("连续3局无人作答，自动模式已停止。")
-                break
-            
-            yield event.plain_result("本局结束，3秒后自动开始下一局…发送「退出自动模式」可停止")
-            
-            if session_id not in self.auto_stop_events:
-                self.auto_stop_events[session_id] = asyncio.Event()
-            
-            try:
-                await asyncio.wait_for(self.auto_stop_events[session_id].wait(), timeout=3.0)
-                # 收到退出信号
-                break
-            except asyncio.TimeoutError:
-                pass
-            
-            first_round = False
-        
-        # 清理自动模式状态
-        if auto_mode:
-            self.auto_sessions.discard(session_id)
-            self.auto_stop_events.pop(session_id, None)
-        self.session_locks.pop(session_id, None)
+                if no_answer_streak >= 3:
+                    yield event.plain_result("连续3局无人作答，自动模式已停止。")
+                    break
+                
+                yield event.plain_result("本局结束，3秒后自动开始下一局…发送「退出自动模式」可停止")
+                
+                if session_id not in self.auto_stop_events:
+                    self.auto_stop_events[session_id] = asyncio.Event()
+                
+                try:
+                    await asyncio.wait_for(self.auto_stop_events[session_id].wait(), timeout=3.0)
+                    # 收到退出信号
+                    break
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass
+                
+                first_round = False
+        finally:
+            if auto_mode:
+                self.auto_sessions.discard(session_id)
+                self.auto_stop_events.pop(session_id, None)
+            await self._maybe_cleanup_session_lock(session_id)
 
     @_command("歌词猜曲", alias={"pjsk歌词猜曲", "猜歌词", "歌词识曲", "歌词猜歌", "/歌词猜曲", "/pjsk歌词猜曲", "/猜歌词", "/歌词识曲", "/歌词猜歌"})
     async def start_guess_lyrics(self, event: AstrMessageEvent):
         """开始歌词猜曲游戏"""
-        async for result in self._run_game_impl(event, auto_mode=False):
-            yield result
+        async with aclosing(self._run_game_impl(event, auto_mode=False)) as gen:
+            async for result in gen:
+                yield result
     
     @_command("自动歌词猜曲", alias={"pjsk自动歌词猜曲", "自动猜歌词", "/自动歌词猜曲", "/pjsk自动歌词猜曲", "/自动猜歌词"})
     async def start_auto_guess_lyrics(self, event: AstrMessageEvent):
         """开始自动歌词猜曲模式"""
+        if self._stopping:
+            return
         if not self.data_initialized:
             yield event.plain_result("数据正在初始化中，请稍后再试...")
             return
@@ -2651,7 +3429,7 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        user_id, _ = self._get_account_identity(event)
+        user_id, platform_name = await self._get_account_identity_async(event)
         if self._is_event_user_blacklisted(event, user_id):
             yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
             return
@@ -2663,25 +3441,39 @@ class GuessLyricsPlugin(Star):
             if session_id in self.active_game_sessions or session_id in self.auto_sessions:
                 yield event.plain_result("当前已经有一个游戏或自动模式在进行中啦~")
                 return
+            cooldown_remaining = self._get_cooldown_remaining(session_id)
+            if cooldown_remaining > 0:
+                time_display = f"{cooldown_remaining:.1f}" if cooldown_remaining < 1 else str(int(cooldown_remaining))
+                yield event.plain_result(f"让我们休息一下吧！{time_display}秒后再来玩哦~ 😊")
+                return
+            daily_limit = int(self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT))
+            if not await asyncio.to_thread(
+                self.db.can_play_today, user_id, daily_limit, platform_name
+            ):
+                yield event.plain_result(f"今天的游戏次数已经用完啦~ 明天再来玩吧！每天最多可以玩{daily_limit}次哦~ ✨")
+                return
             self.auto_sessions.add(session_id)
             self.auto_stop_events[session_id] = asyncio.Event()
         
-        yield event.plain_result("🎮 自动歌词猜曲模式已开启！每局结束后将自动开始下一局，发送「退出自动模式」可随时停止。")
-
         try:
-            async for result in self._run_game_impl(event, auto_mode=True):
-                yield result
+            yield event.plain_result("🎮 自动歌词猜曲模式已开启！每局结束后将自动开始下一局，发送「退出自动模式」可随时停止。")
+            async with aclosing(self._run_game_impl(event, auto_mode=True)) as gen:
+                async for result in gen:
+                    yield result
         finally:
-            # 无论正常结束、早退还是异常，都必须清掉自动模式状态；
-            # 旧实现只在循环正常结束后清理，早退会把 auto_sessions 永久留在集合里，
-            # 导致该群之后再也不能开局（提示「已有游戏在进行中」）。
             self.auto_sessions.discard(session_id)
             self.auto_stop_events.pop(session_id, None)
+            await self._maybe_cleanup_session_lock(session_id)
 
     @_command("退出自动模式", alias={"退出", "/退出自动模式", "/退出"})
     async def quit_auto_mode(self, event: AstrMessageEvent):
         """退出自动歌词猜曲模式（本局进行中时由对局等待器处理）"""
         session_id = event.unified_msg_origin
+        if session_id not in self.auto_sessions or session_id in self.active_game_sessions:
+            return
+        user_id, _ = await self._get_account_identity_async(event)
+        if self._is_event_user_blacklisted(event, user_id):
+            return
         if session_id not in self.auto_sessions or session_id in self.active_game_sessions:
             return
         
@@ -2749,23 +3541,26 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        if not self._is_event_super_user(event):
+        if not await self._is_event_super_user_async(event):
             yield event.plain_result("只有管理员才能使用此命令哦~")
             return
         
         yield event.plain_result("正在刷新本地数据，请稍候...")
         
         try:
-            self.data_manager.reload_data()
-            self.song_manager = LocalSongManager(
-                self.lyrics_dir,
-                self.data_manager,
-                self.cloud_jacket_loader
-            )
+            def _reload_sync():
+                self.data_manager.reload_data()
+                return LocalSongManager(
+                    self.lyrics_dir,
+                    self.data_manager,
+                    self.cloud_jacket_loader,
+                )
+
+            self.song_manager = await asyncio.to_thread(_reload_sync)
 
             # master 题库已同步时，重新套用（保证刷新后仍是同步数据优先）
             if self.master_data.is_ready(SERVER_JP) or self.master_data.is_ready(SERVER_SC):
-                self._on_master_updated()
+                await self._on_master_updated()
 
             yield event.plain_result(
                 f"刷新完成！\n"
@@ -2787,7 +3582,7 @@ class GuessLyricsPlugin(Star):
             return
         
         raw_user_id = str(event.get_sender_id())
-        user_id, platform_name = self._get_account_identity(event)
+        user_id, platform_name = await self._get_account_identity_async(event)
         user_name = event.get_sender_name()
         raw_platform_name = self._get_event_platform_name(event)
         platform_display_name = {
@@ -2802,11 +3597,13 @@ class GuessLyricsPlugin(Star):
                 "当前官方机器人账号尚未绑定QQ号。",
                 "请先发送 /绑定QQ 你的QQ号，完成邮箱验证后再使用。",
             ])
-        elif user_id != raw_user_id:
+        elif user_id != raw_user_id or (
+            raw_platform_name == OFFICIAL_PLATFORM_NAME and platform_name == DEFAULT_PLATFORM_NAME
+        ):
             identity_lines.append(f"🔗 统计账号: {user_id}")
         identity_text = "\n".join(identity_lines)
 
-        user_data = self.db.get_user_stats(user_id, platform_name)
+        user_data = await asyncio.to_thread(self.db.get_user_stats, user_id, platform_name)
         if not user_data:
             yield event.plain_result(
                 f"{identity_text}\n\n"
@@ -2814,14 +3611,18 @@ class GuessLyricsPlugin(Star):
             )
             return
         
-        score, attempts, correct_attempts, last_play_date, daily_plays = user_data
+        score = int(user_data[0] or 0)
+        attempts = int(user_data[1] or 0)
+        correct_attempts = int(user_data[2] or 0)
+        last_play_date = user_data[3]
+        daily_plays = int(user_data[4] or 0)
         accuracy = (correct_attempts * 100 / attempts) if attempts > 0 else 0
-        rank = self.db.get_user_rank(score, platform_name)
+        rank = await asyncio.to_thread(self.db.get_user_rank, score, platform_name)
         
-        daily_limit = self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT)
+        daily_limit = int(self.config.get("daily_play_limit", Config.DEFAULT_DAILY_LIMIT))
         today = time.strftime("%Y-%m-%d")
         
-        if daily_limit == -1:
+        if daily_limit < 0:
             remaining_plays = "无限次数"
         elif last_play_date == today:
             remaining = daily_limit - daily_plays
@@ -2851,12 +3652,12 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        self._cleanup_output_dir()
+        await asyncio.to_thread(self._cleanup_output_dir)
         
         ranking_count = self.config.get("ranking_display_count", 10)
         # 边界值验证：确保排行榜人数在合理范围内
         ranking_count = max(1, min(int(ranking_count), 50))
-        rows = self.db.get_ranking(ranking_count)
+        rows = await asyncio.to_thread(self.db.get_ranking, ranking_count)
         
         if not rows:
             yield event.plain_result("还没有人参与过歌词猜曲游戏呢~ 快来成为第一个玩家吧！✨")
@@ -2883,7 +3684,7 @@ class GuessLyricsPlugin(Star):
                 yield event.plain_result(reject_msg)
             return
         
-        sender_id, platform_name = self._get_account_identity(event)
+        sender_id, platform_name = await self._get_account_identity_async(event)
         if self._is_event_user_blacklisted(event, sender_id):
             yield event.plain_result("抱歉，你已被禁止使用此功能 😔")
             return
@@ -2897,18 +3698,30 @@ class GuessLyricsPlugin(Star):
             if not custom_name.replace(' ', '').isprintable():
                 yield event.plain_result("自定义名称包含非法字符！")
                 return
-            self.db.set_custom_name(sender_id, event.get_sender_name(), custom_name, platform_name)
+            await asyncio.to_thread(
+                self.db.set_custom_name, sender_id, event.get_sender_name(), custom_name, platform_name
+            )
             yield event.plain_result(f"好的！你的自定义名称已设置为：{custom_name} ✨")
         else:
-            if self.db.set_custom_name(sender_id, event.get_sender_name(), None, platform_name):
+            cleared = await asyncio.to_thread(
+                self.db.set_custom_name, sender_id, event.get_sender_name(), None, platform_name
+            )
+            if cleared:
                 yield event.plain_result("好的！你的自定义名称已清除 ✨")
             else:
                 yield event.plain_result("你还没有参与过游戏哦~ 🎮")
     
     async def terminate(self):
-        """插件终止时取消任务并关闭外部资源。"""
+        """插件终止时取消任务、停止在途自动模式并关闭外部资源。"""
         logger.info("Closing PJSK Guess Lyrics Plugin...")
         self._stopping = True
+
+        for ev in list(self.auto_stop_events.values()):
+            ev.set()
+        self.auto_sessions.clear()
+        self.auto_stop_events.clear()
+        self.active_game_sessions.clear()
+        self.game_sessions.clear()
 
         tasks = [task for task in self._background_tasks if task is not asyncio.current_task()]
         for task in tasks:
@@ -2918,6 +3731,11 @@ class GuessLyricsPlugin(Star):
         self._background_tasks.clear()
         self.session_locks.clear()
         self.image_generator.clear_fonts()
+
+        try:
+            await self.cloud_jacket_loader.close()
+        except Exception as e:
+            logger.warning(f"关闭曲绘下载会话时出错: {e}")
 
         try:
             await self.master_data.terminate()

@@ -22,8 +22,11 @@ import asyncio
 import base64
 import gc
 import json
+import os
 import random
+import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -31,10 +34,19 @@ import aiohttp
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """先写 .tmp 再原子替换，避免进程中断留下半截 JSON。"""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    """先写进程/线程唯一的 .tmp 再原子替换，避免多插件共享目录写冲突或留下半截 JSON。"""
+    tmp = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 try:  # 在 AstrBot 内使用其 logger，脱离 AstrBot（单测）时退回标准 logging
     from astrbot.api import logger
@@ -110,6 +122,7 @@ class MasterDataService:
         self._session: aiohttp.ClientSession | None = None
         self._update_task: asyncio.Task | None = None
         self._callback_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         # 题库更新后的回调（由插件主流程注入，用于刷新匹配数据）
         self.on_songs_updated = None
 
@@ -129,27 +142,69 @@ class MasterDataService:
 
     # ---------- 生命周期 ----------
 
+    def _startup_load_sync(self) -> tuple[dict, dict, dict, dict, dict[str, list[dict]], bool]:
+        """在工作线程中执行本地元数据、补充数据与派生题库加载，避免阻塞事件循环。"""
+        self.music_dir.mkdir(parents=True, exist_ok=True)
+        meta = self._read_meta_sync()
+        cn_by_title, alias_by_id, alias_by_title = self._read_extras_sync()
+        songs_map: dict[str, list[dict]] = {SERVER_JP: [], SERVER_SC: []}
+        loaded_any = False
+        meta_dirty = False
+
+        for server in (SERVER_JP, SERVER_SC):
+            songs = self._read_derived_sync(server)
+            if not songs:
+                rebuilt = self._rebuild_from_local_prepare(
+                    server,
+                    meta=meta,
+                    cn_by_title=cn_by_title,
+                    alias_by_id=alias_by_id,
+                    alias_by_title=alias_by_title,
+                )
+                if rebuilt is None:
+                    continue
+                songs, server_meta = rebuilt
+                meta.setdefault("servers", {})[server] = server_meta
+                meta_dirty = True
+            songs_map[server] = songs
+            loaded_any = True
+
+            info = meta.setdefault("servers", {}).get(server, {})
+            if info.get("derived_rule") != DERIVED_RULE:
+                rebuilt = self._rebuild_from_local_prepare(
+                    server,
+                    meta=meta,
+                    cn_by_title=cn_by_title,
+                    alias_by_id=alias_by_id,
+                    alias_by_title=alias_by_title,
+                )
+                if rebuilt is not None:
+                    songs, server_meta = rebuilt
+                    songs_map[server] = songs
+                    meta.setdefault("servers", {})[server] = server_meta
+                    meta_dirty = True
+                else:
+                    info.pop("updated_at", None)
+                    meta_dirty = True
+
+        if meta_dirty:
+            self._write_meta_sync(meta)
+        return meta, cn_by_title, alias_by_id, alias_by_title, songs_map, loaded_any
+
     async def start(self):
         """启动：加载本地缓存，缺失则立即拉取，并启动 24h 周期更新任务。"""
-        self.music_dir.mkdir(parents=True, exist_ok=True)
-        self._load_meta()
-        self._load_extras_memory()
+        self._stopping = False
+        meta, cn_by_title, alias_by_id, alias_by_title, songs_map, loaded_any = (
+            await asyncio.to_thread(self._startup_load_sync)
+        )
+        if self._stopping:
+            return
+        self.meta = meta
+        self.cn_by_title = cn_by_title
+        self.alias_by_id = alias_by_id
+        self.alias_by_title = alias_by_title
+        self.songs = songs_map
 
-        loaded_any = False
-        for server in (SERVER_JP, SERVER_SC):
-            if not self._load_derived(server):
-                # derived.json 缺失/损坏时先用本地原始文件离线重建；
-                # 旧实现直接 continue，等于永久放弃自愈。
-                if not self._rebuild_from_local(server):
-                    continue
-            loaded_any = True
-            # 派生规则升级时，用本地缓存的原始文件离线重建
-            info = self.meta.setdefault("servers", {}).get(server, {})
-            if info.get("derived_rule") != DERIVED_RULE:
-                if not self._rebuild_from_local(server):
-                    # 本地原始文件不全，清除时间戳以便周期任务重新拉取
-                    info.pop("updated_at", None)
-                    self._save_meta()
         if loaded_any:
             logger.info("[PJSK歌词猜曲] 本地题库加载完成。")
             self._notify_updated()
@@ -157,6 +212,7 @@ class MasterDataService:
         self._update_task = asyncio.create_task(self._update_loop())
 
     async def terminate(self):
+        self._stopping = True
         if self._update_task:
             self._update_task.cancel()
             try:
@@ -249,11 +305,14 @@ class MasterDataService:
 
             updated = False
             extras_updated = False
+            rebuilt_servers: set[str] = set()
             # 先更新共用补充数据（别名/翻译），重建派生数据时才能带上它们
             if stale_extras:
                 try:
                     extras_updated = await self._update_extras(stale_extras)
                     updated = updated or extras_updated
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"[PJSK歌词猜曲] 补充数据（别名/翻译）更新失败: {e}",
@@ -261,30 +320,47 @@ class MasterDataService:
                     )
 
             for server in stale_servers:
+                if self._stopping:
+                    return
                 try:
                     if await self._update_server(server, force=force):
                         updated = True
+                        rebuilt_servers.add(server)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"[PJSK歌词猜曲] {SERVER_LABELS[server]}题库更新失败: {e}",
                         exc_info=True,
                     )
 
-            if extras_updated:
+            if extras_updated and not self._stopping:
                 for server in (SERVER_JP, SERVER_SC):
-                    if not self.songs.get(server):
+                    if server in rebuilt_servers or not self.songs.get(server):
                         continue
                     try:
-                        if self._rebuild_from_local(server):
+                        prepared = await asyncio.to_thread(
+                            self._rebuild_from_local_prepare,
+                            server,
+                            meta=self.meta,
+                            cn_by_title=dict(self.cn_by_title),
+                            alias_by_id=dict(self.alias_by_id),
+                            alias_by_title=dict(self.alias_by_title),
+                        )
+                        if prepared is not None and not self._stopping:
+                            songs, server_meta = prepared
+                            self._commit_server_result(server, songs, server_meta)
                             updated = True
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"[PJSK歌词猜曲] {SERVER_LABELS[server]}补充数据重建失败: {e}",
                             exc_info=True,
                         )
 
-            if updated:
-                self._save_meta()
+            if updated and not self._stopping:
+                await asyncio.to_thread(self._write_meta_sync, dict(self.meta))
                 self._notify_updated()
 
     def _notify_updated(self):
@@ -305,30 +381,63 @@ class MasterDataService:
 
     # ---------- 单服务器题库更新 ----------
 
-    def _try_load_from_shared_cache(self, server: str, expected_version: str = "") -> bool:
-        """若配置了共享本地 masterdata 缓存目录且数据可用，则直接从中构建派生题库。"""
+    def _commit_server_result(self, server: str, songs: list[dict], server_meta: dict) -> None:
+        """在事件循环侧提交单服题库与元数据，避免工作线程与 terminate() 并发改写。"""
+        if self._stopping:
+            return
+        self.songs[server] = songs
+        self.meta.setdefault("servers", {})[server] = server_meta
+
+    def _prepare_shared_cache(
+        self,
+        server: str,
+        expected_version: str = "",
+        *,
+        cn_by_title: dict[str, str] | None = None,
+        alias_by_id: dict[int, list[str]] | None = None,
+        alias_by_title: dict[str, list[str]] | None = None,
+    ) -> tuple[list[dict], dict] | None:
+        """在线程中读取共享缓存并构建派生题库，不直接修改 self.songs/self.meta。"""
         shared_dir = self._shared_server_dir(server)
         if shared_dir is None or not shared_dir.is_dir():
-            return False
+            return None
         parsed: dict = {}
         try:
             for _, local_name in _SERVER_FILES[server]:
                 src = shared_dir / local_name
                 if not src.is_file():
-                    return False
+                    return None
                 parsed[local_name] = json.loads(src.read_text(encoding="utf-8"))
             shared_ver = str((parsed.get("current_version.json") or {}).get("dataVersion") or "").strip()
-            if expected_version and shared_ver and shared_ver != expected_version:
-                return False
-            self._store_server(server, parsed, shared_ver or expected_version, via="shared-cache", write_raw=False)
-            return True
+            if expected_version and shared_ver != expected_version:
+                return None
+            return self._prepare_server_storage(
+                server,
+                parsed,
+                shared_ver,
+                via="shared-cache",
+                write_raw=False,
+                cn_by_title=cn_by_title,
+                alias_by_id=alias_by_id,
+                alias_by_title=alias_by_title,
+            )
         except Exception as e:
             logger.debug(f"[PJSK歌词猜曲] 读取共享缓存失败({server}): {e}")
-            return False
+            return None
         finally:
             parsed.clear()
             del parsed
             gc.collect()
+
+    def _try_load_from_shared_cache(self, server: str, expected_version: str = "") -> bool:
+        """若配置了共享本地 masterdata 缓存目录且数据可用，则直接从中构建派生题库。"""
+        prepared = self._prepare_shared_cache(server, expected_version)
+        if prepared is None:
+            return False
+        songs, server_meta = prepared
+        self._commit_server_result(server, songs, server_meta)
+        self._save_meta()
+        return True
 
     async def _update_server(self, server: str, force: bool = False) -> bool:
         """更新单个服务器的歌曲题库，返回题库是否有变化。"""
@@ -350,15 +459,31 @@ class MasterDataService:
         ):
             if info.get("updated_at", 0) < time.time() - 300:
                 info["updated_at"] = time.time()
-                self._save_meta()
+                await asyncio.to_thread(self._write_meta_sync, dict(self.meta))
             return False
 
-        if not force and await asyncio.to_thread(self._try_load_from_shared_cache, server, data_version):
-            return True
+        if not force:
+            prepared_shared = await asyncio.to_thread(
+                self._prepare_shared_cache,
+                server,
+                data_version,
+                cn_by_title=dict(self.cn_by_title),
+                alias_by_id=dict(self.alias_by_id),
+                alias_by_title=dict(self.alias_by_title),
+            )
+            if prepared_shared is not None:
+                if self._stopping:
+                    return False
+                songs, server_meta = prepared_shared
+                self._commit_server_result(server, songs, server_meta)
+                await asyncio.to_thread(self._write_meta_sync, dict(self.meta))
+                return True
 
         parsed: dict = {}
         try:
             for remote_path, local_name in _SERVER_FILES[server]:
+                if self._stopping:
+                    return False
                 if local_name == "current_version.json" and version_data is not None:
                     parsed[local_name] = version_data
                     continue
@@ -368,56 +493,109 @@ class MasterDataService:
                 parsed[local_name] = data
                 await asyncio.sleep(0.3)  # 轻微限速，尊重匿名 API 配额
 
-            await asyncio.to_thread(self._store_server, server, parsed, data_version, "github")
+            if self._stopping:
+                return False
+            songs, server_meta = await asyncio.to_thread(
+                self._prepare_server_storage,
+                server,
+                parsed,
+                data_version,
+                "github",
+                True,
+                dict(self.cn_by_title),
+                dict(self.alias_by_id),
+                dict(self.alias_by_title),
+            )
+            if self._stopping:
+                return False
+            self._commit_server_result(server, songs, server_meta)
+            await asyncio.to_thread(self._write_meta_sync, dict(self.meta))
             return True
+        finally:
+            parsed.clear()
+            del parsed
+            gc.collect()
+
+    def _find_local_raw_file(self, server: str, local_name: str) -> Path | None:
+        """优先查插件本地原始目录，缺失时回退到 shared_masterdata_dir。"""
+        local_path = self._server_dir(server) / local_name
+        if local_path.is_file():
+            return local_path
+        shared_dir = self._shared_server_dir(server)
+        if shared_dir is not None:
+            shared_path = shared_dir / local_name
+            if shared_path.is_file():
+                return shared_path
+        return None
+
+    def _rebuild_from_local_prepare(
+        self,
+        server: str,
+        *,
+        meta: dict | None = None,
+        cn_by_title: dict[str, str] | None = None,
+        alias_by_id: dict[int, list[str]] | None = None,
+        alias_by_title: dict[str, list[str]] | None = None,
+    ) -> tuple[list[dict], dict] | None:
+        """用本地或共享缓存的原始 JSON 离线重建派生题库，返回 (songs, server_meta)。"""
+        parsed: dict = {}
+        try:
+            for _, local_name in _SERVER_FILES[server]:
+                f = self._find_local_raw_file(server, local_name)
+                if f is None:
+                    logger.warning(
+                        f"[PJSK歌词猜曲] 本地缺少 {SERVER_LABELS[server]}/{local_name}，跳过离线重建"
+                    )
+                    return None
+                try:
+                    parsed[local_name] = json.loads(f.read_text(encoding="utf-8"))
+                except Exception as e:
+                    logger.warning(f"[PJSK歌词猜曲] 本地文件 {local_name} 解析失败: {e}")
+                    return None
+            meta_src = meta if meta is not None else self.meta
+            info = meta_src.get("servers", {}).get(server, {})
+            file_ver = str((parsed.get("current_version.json") or {}).get("dataVersion") or "").strip()
+            data_ver = str(info.get("data_version") or file_ver or "").strip()
+            return self._prepare_server_storage(
+                server,
+                parsed,
+                data_ver,
+                via="local-rebuild",
+                write_raw=False,
+                cn_by_title=cn_by_title,
+                alias_by_id=alias_by_id,
+                alias_by_title=alias_by_title,
+            )
+        except Exception as e:
+            logger.warning(f"[PJSK歌词猜曲] {SERVER_LABELS[server]}离线重建失败: {e}")
+            return None
         finally:
             parsed.clear()
             del parsed
             gc.collect()
 
     def _rebuild_from_local(self, server: str) -> bool:
-        """用本地缓存的原始 JSON 离线重建派生题库（用于派生规则升级）。"""
-        sdir = self._server_dir(server)
-        parsed: dict = {}
-        try:
-            for _, local_name in _SERVER_FILES[server]:
-                f = sdir / local_name
-                if not f.exists():
-                    logger.warning(
-                        f"[PJSK歌词猜曲] 本地缺少 {SERVER_LABELS[server]}/{local_name}，跳过离线重建"
-                    )
-                    return False
-                try:
-                    parsed[local_name] = json.loads(f.read_text(encoding="utf-8"))
-                except Exception as e:
-                    logger.warning(f"[PJSK歌词猜曲] 本地文件 {local_name} 解析失败: {e}")
-                    return False
-            info = self.meta.get("servers", {}).get(server, {})
-            self._store_server(
-                server,
-                parsed,
-                str(info.get("data_version") or ""),
-                via="local-rebuild",
-                write_raw=False,
-            )
-            return True
-        except Exception as e:
-            logger.warning(f"[PJSK歌词猜曲] {SERVER_LABELS[server]}离线重建失败: {e}")
+        """用本地或共享缓存的原始 JSON 离线重建派生题库（同步兼容入口）。"""
+        prepared = self._rebuild_from_local_prepare(server)
+        if prepared is None:
             return False
-        finally:
-            parsed.clear()
-            del parsed
-            gc.collect()
+        songs, server_meta = prepared
+        self._commit_server_result(server, songs, server_meta)
+        self._save_meta()
+        return True
 
-    def _store_server(
+    def _prepare_server_storage(
         self,
         server: str,
         parsed: dict,
         data_version: str,
         via: str,
         write_raw: bool = True,
-    ):
-        """落盘原始文件并重建派生题库，完成后立即释放原始大对象。"""
+        cn_by_title: dict[str, str] | None = None,
+        alias_by_id: dict[int, list[str]] | None = None,
+        alias_by_title: dict[str, list[str]] | None = None,
+    ) -> tuple[list[dict], dict]:
+        """落盘原始文件与派生题库，返回 (songs, server_meta)，不触碰实例内存状态。"""
         sdir = self._server_dir(server)
         sdir.mkdir(parents=True, exist_ok=True)
         if write_raw:
@@ -432,19 +610,22 @@ class MasterDataService:
                 except OSError:
                     pass
 
-        songs = self._build_derived(parsed)
+        songs = self._build_derived(
+            parsed,
+            cn_by_title=cn_by_title,
+            alias_by_id=alias_by_id,
+            alias_by_title=alias_by_title,
+        )
         parsed.clear()
         if not songs:
             raise RuntimeError(f"{SERVER_LABELS[server]}题库解析结果为空")
 
-        self.songs[server] = songs
         _atomic_write_text(
             self.derived_path[server], json.dumps(songs, ensure_ascii=False)
         )
 
         display_version = data_version or datetime.now().strftime("%Y%m%d")
-        servers = self.meta.setdefault("servers", {})
-        servers[server] = {
+        server_meta = {
             "version": display_version,
             "data_version": data_version or None,
             "updated_at": time.time(),
@@ -452,23 +633,93 @@ class MasterDataService:
             "count": len(songs),
             "derived_rule": DERIVED_RULE,
         }
-        self._save_meta()
         logger.info(
             f"[PJSK歌词猜曲] {SERVER_LABELS[server]}题库已更新: "
             f"{len(songs)} 首, 版本 {display_version} (via {via})"
         )
         gc.collect()
+        return songs, server_meta
+
+    def _store_server(
+        self,
+        server: str,
+        parsed: dict,
+        data_version: str,
+        via: str,
+        write_raw: bool = True,
+    ):
+        """落盘原始文件并重建派生题库，完成后立即释放原始大对象（同步兼容入口）。"""
+        songs, server_meta = self._prepare_server_storage(
+            server,
+            parsed,
+            data_version,
+            via=via,
+            write_raw=write_raw,
+        )
+        self._commit_server_result(server, songs, server_meta)
+        self._save_meta()
 
     # ---------- 补充数据（别名 / 翻译） ----------
+
+    @staticmethod
+    def _parse_extra_payload(key: str, data) -> tuple[dict, dict, dict]:
+        cn_by_title: dict[str, str] = {}
+        alias_by_id: dict[int, list[str]] = {}
+        alias_by_title: dict[str, list[str]] = {}
+        if key == "translation" and isinstance(data, dict):
+            cn_by_title = dict(data.get("title") or {})
+        elif key == "alias" and isinstance(data, dict):
+            for entry in data.get("musics", []):
+                mid = entry.get("music_id")
+                aliases = [a for a in entry.get("aliases", []) if a]
+                if not isinstance(mid, int):
+                    continue
+                alias_by_id[mid] = aliases
+                title = entry.get("title")
+                if title:
+                    alias_by_title[title] = aliases
+        return cn_by_title, alias_by_id, alias_by_title
+
+    def _write_extra_sync(self, key: str, raw: bytes) -> tuple[object, dict, dict, dict]:
+        data = json.loads(raw.decode("utf-8"))
+        cn_by_title, alias_by_id, alias_by_title = self._parse_extra_payload(key, data)
+        if key == "translation":
+            _atomic_write_text(
+                self.music_dir / "translation_music.json",
+                json.dumps(data, ensure_ascii=False),
+            )
+        elif key == "alias":
+            _atomic_write_text(
+                self.music_dir / "alias.json",
+                json.dumps(data, ensure_ascii=False),
+            )
+        return data, cn_by_title, alias_by_id, alias_by_title
 
     async def _update_extras(self, keys: list[str]) -> bool:
         """更新补充数据，返回至少一个数据源是否成功刷新。"""
         errors = []
         updated = False
         for key in keys:
+            if self._stopping:
+                return updated
             try:
                 raw = await self._fetch_url(_EXTRA_SOURCES[key])
-                self._store_extra(key, json.loads(raw.decode("utf-8")), update_meta=True)
+                data, cn_by_title, alias_by_id, alias_by_title = await asyncio.to_thread(
+                    self._write_extra_sync, key, raw
+                )
+                if self._stopping:
+                    return updated
+                if key == "translation":
+                    self.cn_by_title = cn_by_title
+                elif key == "alias":
+                    self.alias_by_id = alias_by_id
+                    self.alias_by_title = alias_by_title
+                extras = self.meta.setdefault("extras", {})
+                extras[key] = {
+                    "updated_at": time.time(),
+                    "generated_at": data.get("generated_at") if isinstance(data, dict) else None,
+                }
+                await asyncio.to_thread(self._write_meta_sync, dict(self.meta))
                 updated = True
             except asyncio.CancelledError:
                 raise
@@ -479,30 +730,22 @@ class MasterDataService:
             raise RuntimeError("全部补充数据拉取失败: " + "; ".join(errors))
         return updated
 
-    def _store_extra(self, key: str, data, update_meta: bool = False):
+    def _store_extra(self, key: str, data, update_meta: bool = False, write_disk: bool = True):
+        cn_by_title, alias_by_id, alias_by_title = self._parse_extra_payload(key, data)
         if key == "translation":
-            # 结构: {"artist": {...}, "title": {日文原名: 中文译名}, "vocalCaption": {...}}
-            self.cn_by_title = dict(data.get("title") or {})
-            _atomic_write_text(
-                self.music_dir / "translation_music.json",
-                json.dumps(data, ensure_ascii=False),
-            )
+            self.cn_by_title = cn_by_title
+            if write_disk:
+                _atomic_write_text(
+                    self.music_dir / "translation_music.json",
+                    json.dumps(data, ensure_ascii=False),
+                )
         elif key == "alias":
-            # 结构: {"generated_at": ..., "musics": [{"music_id": int, "title": str, "aliases": [...]}]}
-            self.alias_by_id = {}
-            self.alias_by_title = {}
-            for entry in data.get("musics", []):
-                mid = entry.get("music_id")
-                aliases = [a for a in entry.get("aliases", []) if a]
-                if not isinstance(mid, int):
-                    continue
-                self.alias_by_id[mid] = aliases
-                title = entry.get("title")
-                if title:
-                    self.alias_by_title[title] = aliases
-            _atomic_write_text(
-                self.music_dir / "alias.json", json.dumps(data, ensure_ascii=False)
-            )
+            self.alias_by_id = alias_by_id
+            self.alias_by_title = alias_by_title
+            if write_disk:
+                _atomic_write_text(
+                    self.music_dir / "alias.json", json.dumps(data, ensure_ascii=False)
+                )
 
         if update_meta:
             extras = self.meta.setdefault("extras", {})
@@ -512,8 +755,11 @@ class MasterDataService:
             }
             self._save_meta()
 
-    def _load_extras_memory(self):
-        """启动时从本地缓存恢复别名/翻译数据（不刷新更新时间戳）。"""
+    def _read_extras_sync(self) -> tuple[dict[str, str], dict[int, list[str]], dict[str, list[str]]]:
+        """只读加载本地别名/翻译缓存，绝不回写磁盘。"""
+        cn_by_title: dict[str, str] = {}
+        alias_by_id: dict[int, list[str]] = {}
+        alias_by_title: dict[str, list[str]] = {}
         path_map = {
             "translation": self.music_dir / "translation_music.json",
             "alias": self.music_dir / "alias.json",
@@ -523,13 +769,33 @@ class MasterDataService:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                self._store_extra(key, data, update_meta=False)
+                parsed_cn, parsed_id, parsed_title = self._parse_extra_payload(key, data)
+                if key == "translation":
+                    cn_by_title = parsed_cn
+                elif key == "alias":
+                    alias_by_id = parsed_id
+                    alias_by_title = parsed_title
             except Exception as e:
                 logger.warning(f"[PJSK歌词猜曲] 加载本地 {key} 数据失败: {e}")
+        return cn_by_title, alias_by_id, alias_by_title
+
+    def _load_extras_memory(self):
+        """启动时从本地缓存恢复别名/翻译数据（不刷新更新时间戳，不回写磁盘）。"""
+        self.cn_by_title, self.alias_by_id, self.alias_by_title = self._read_extras_sync()
 
     # ---------- 派生题库构建 ----------
 
-    def _build_derived(self, parsed: dict) -> list[dict]:
+    def _build_derived(
+        self,
+        parsed: dict,
+        *,
+        cn_by_title: dict[str, str] | None = None,
+        alias_by_id: dict[int, list[str]] | None = None,
+        alias_by_title: dict[str, list[str]] | None = None,
+    ) -> list[dict]:
+        cn_map = self.cn_by_title if cn_by_title is None else cn_by_title
+        a_id_map = self.alias_by_id if alias_by_id is None else alias_by_id
+        a_title_map = self.alias_by_title if alias_by_title is None else alias_by_title
         musics = parsed.get("musics.json", [])
         result: list[dict] = []
         for m in musics:
@@ -537,45 +803,57 @@ class MasterDataService:
             title = m.get("title")
             if mid is None or not title:
                 continue
-            aliases = list(self.alias_by_id.get(mid, []))
+            aliases = list(a_id_map.get(mid, []))
             if not aliases:
-                aliases = list(self.alias_by_title.get(title, []))
-            cn = self.cn_by_title.get(title) or title
+                aliases = list(a_title_map.get(title, []))
+            cn = cn_map.get(title) or title
             result.append({"id": mid, "title": title, "cn": cn, "aliases": aliases})
         result.sort(key=lambda x: x["id"])
         return result
 
     # ---------- 本地加载 ----------
 
-    def _load_meta(self):
+    def _read_meta_sync(self) -> dict:
         if not self.meta_path.exists():
-            self.meta = {}
-            return
+            return {}
         try:
-            self.meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except Exception as e:
             logger.warning(f"[PJSK歌词猜曲] meta.json 解析失败，将重建: {e}")
-            self.meta = {}
+            return {}
 
-    def _save_meta(self):
+    def _write_meta_sync(self, meta: dict) -> None:
         self.music_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(
-            self.meta_path, json.dumps(self.meta, ensure_ascii=False, indent=1)
+            self.meta_path, json.dumps(meta, ensure_ascii=False, indent=1)
         )
 
-    def _load_derived(self, server: str) -> bool:
+    def _load_meta(self):
+        self.meta = self._read_meta_sync()
+
+    def _save_meta(self):
+        self._write_meta_sync(self.meta)
+
+    def _read_derived_sync(self, server: str) -> list[dict] | None:
         path = self.derived_path[server]
         if not path.exists():
-            return False
+            return None
         try:
             songs = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(songs, list) or not songs:
-                return False
-            self.songs[server] = songs
-            return True
+                return None
+            return songs
         except Exception as e:
             logger.warning(f"[PJSK歌词猜曲] 加载 {SERVER_LABELS[server]}派生题库失败: {e}")
+            return None
+
+    def _load_derived(self, server: str) -> bool:
+        songs = self._read_derived_sync(server)
+        if not songs:
             return False
+        self.songs[server] = songs
+        return True
 
     # ---------- 网络层 ----------
 
@@ -615,7 +893,12 @@ class MasterDataService:
             async with session.get(raw_url) as resp:
                 if resp.status == 200:
                     data = await resp.read()
-                    return json.loads(data.decode("utf-8")), None
+                    parsed_obj = (
+                        json.loads(data.decode("utf-8"))
+                        if small
+                        else await asyncio.to_thread(lambda b: json.loads(b.decode("utf-8")), data)
+                    )
+                    return parsed_obj, None
                 logger.warning(
                     f"[PJSK歌词猜曲] raw.githubusercontent 返回 {resp.status}: {repo}/{remote_path}"
                 )
@@ -633,7 +916,14 @@ class MasterDataService:
                     encoding = payload.get("encoding", "base64")
                     sha = payload.get("sha")
                     if content and encoding == "base64":
-                        return json.loads(base64.b64decode(content)), sha
+                        parsed_obj = (
+                            json.loads(base64.b64decode(content))
+                            if small
+                            else await asyncio.to_thread(
+                                lambda c: json.loads(base64.b64decode(c)), content
+                            )
+                        )
+                        return parsed_obj, sha
                     if small:
                         logger.warning(
                             f"[PJSK歌词猜曲] GitHub API 未返回 {repo}/{remote_path} 的内容，回退 jsDelivr"
@@ -659,7 +949,10 @@ class MasterDataService:
                 async with session.get(api_url, headers={"Accept": "application/vnd.github.raw"}) as resp:
                     if resp.status == 200:
                         data = await resp.read()
-                        return json.loads(data.decode("utf-8")), None
+                        parsed_obj = await asyncio.to_thread(
+                            lambda b: json.loads(b.decode("utf-8")), data
+                        )
+                        return parsed_obj, None
                     logger.warning(
                         f"[PJSK歌词猜曲] GitHub API raw 通道返回 {resp.status}: {repo}/{remote_path}"
                     )
@@ -674,7 +967,12 @@ class MasterDataService:
         jsd_url = _JSDELIVR_TPL.format(repo=repo, branch=_GITHUB_BRANCH, path=remote_path)
         try:
             data = await self._fetch_url(jsd_url)
-            return json.loads(data.decode("utf-8")), None
+            parsed_obj = (
+                json.loads(data.decode("utf-8"))
+                if small
+                else await asyncio.to_thread(lambda b: json.loads(b.decode("utf-8")), data)
+            )
+            return parsed_obj, None
         except asyncio.CancelledError:
             raise
         except Exception as e:
