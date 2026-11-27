@@ -27,6 +27,12 @@
     "default": 24,
     "hint": "master 题库每 24 小时自动检查一次，仅在游戏数据版本变化时重新下载大文件。"
   },
+  "shared_masterdata_dir": {
+    "description": "共享本地 MasterData 缓存目录（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "可选：配置共享的本地 masterdata 目录路径（含 jp/sc 子目录），减少多插件重复下载与解析。"
+  },
   "connect_link_template": {
     "description": "指令连接的 markdown 模板（仅QQ官方机器人）",
     "type": "string",

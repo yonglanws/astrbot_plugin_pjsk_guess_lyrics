@@ -20,7 +20,9 @@
 
 import asyncio
 import base64
+import gc
 import json
+import random
 import time
 from datetime import datetime
 from pathlib import Path
@@ -83,12 +85,17 @@ class MasterDataService:
         data_dir: Path,
         update_interval_hours: int = 24,
         request_timeout: int = 90,
+        shared_cache_dir: Path | str | None = None,
+        startup_delay: float | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.music_dir = self.data_dir / "musicdata"
         self.music_dir.mkdir(parents=True, exist_ok=True)
         self.update_interval_hours = max(1, int(update_interval_hours))
         self.request_timeout = request_timeout
+        raw_shared = str(shared_cache_dir or "").strip()
+        self.shared_cache_dir: Path | None = Path(raw_shared) if raw_shared else None
+        self.startup_delay: float | None = startup_delay
 
         self.meta_path = self.music_dir / "meta.json"
         self.meta: dict = {}
@@ -102,6 +109,7 @@ class MasterDataService:
         self._fetch_lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
         self._update_task: asyncio.Task | None = None
+        self._callback_tasks: set[asyncio.Task] = set()
         # 题库更新后的回调（由插件主流程注入，用于刷新匹配数据）
         self.on_songs_updated = None
 
@@ -109,6 +117,11 @@ class MasterDataService:
 
     def _server_dir(self, server: str) -> Path:
         return self.music_dir / server
+
+    def _shared_server_dir(self, server: str) -> Path | None:
+        if self.shared_cache_dir is None:
+            return None
+        return self.shared_cache_dir / server
 
     @property
     def derived_path(self) -> dict[str, Path]:
@@ -151,9 +164,20 @@ class MasterDataService:
             except (asyncio.CancelledError, Exception):
                 pass
             self._update_task = None
+        if self._callback_tasks:
+            cb_tasks = list(self._callback_tasks)
+            for t in cb_tasks:
+                t.cancel()
+            await asyncio.gather(*cb_tasks, return_exceptions=True)
+            self._callback_tasks.clear()
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
+        self.songs = {SERVER_JP: [], SERVER_SC: []}
+        self.cn_by_title.clear()
+        self.alias_by_id.clear()
+        self.alias_by_title.clear()
+        gc.collect()
 
     # ---------- 对外查询接口 ----------
 
@@ -180,9 +204,18 @@ class MasterDataService:
     # ---------- 周期更新 ----------
 
     async def _update_loop(self):
-        """每 30 分钟检查一次，超过更新间隔（默认 24h）的数据源自动重新拉取。"""
+        """启动错峰后每 30 分钟检查一次，超过更新间隔（默认 24h）的数据源自动重新拉取。"""
+        has_local = any(self.songs.values())
+        if self.startup_delay is not None:
+            delay = max(0.0, float(self.startup_delay))
+        else:
+            delay = random.uniform(15.0, 90.0) if has_local else random.uniform(2.0, 8.0)
+        if delay > 0:
+            await asyncio.sleep(delay)
         try:
             await self.refresh_if_stale()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"[PJSK歌词猜曲] 首次题库检查失败: {e}", exc_info=True)
         while True:
@@ -259,7 +292,9 @@ class MasterDataService:
             try:
                 result = self.on_songs_updated()
                 if asyncio.iscoroutine(result):
-                    asyncio.get_running_loop().create_task(result)
+                    task = asyncio.get_running_loop().create_task(result)
+                    self._callback_tasks.add(task)
+                    task.add_done_callback(self._callback_tasks.discard)
             except RuntimeError:
                 try:
                     result.close()
@@ -269,6 +304,31 @@ class MasterDataService:
                 logger.warning(f"[PJSK歌词猜曲] 题库更新回调执行失败: {e}")
 
     # ---------- 单服务器题库更新 ----------
+
+    def _try_load_from_shared_cache(self, server: str, expected_version: str = "") -> bool:
+        """若配置了共享本地 masterdata 缓存目录且数据可用，则直接从中构建派生题库。"""
+        shared_dir = self._shared_server_dir(server)
+        if shared_dir is None or not shared_dir.is_dir():
+            return False
+        parsed: dict = {}
+        try:
+            for _, local_name in _SERVER_FILES[server]:
+                src = shared_dir / local_name
+                if not src.is_file():
+                    return False
+                parsed[local_name] = json.loads(src.read_text(encoding="utf-8"))
+            shared_ver = str((parsed.get("current_version.json") or {}).get("dataVersion") or "").strip()
+            if expected_version and shared_ver and shared_ver != expected_version:
+                return False
+            self._store_server(server, parsed, shared_ver or expected_version, via="shared-cache", write_raw=False)
+            return True
+        except Exception as e:
+            logger.debug(f"[PJSK歌词猜曲] 读取共享缓存失败({server}): {e}")
+            return False
+        finally:
+            parsed.clear()
+            del parsed
+            gc.collect()
 
     async def _update_server(self, server: str, force: bool = False) -> bool:
         """更新单个服务器的歌曲题库，返回题库是否有变化。"""
@@ -293,57 +353,87 @@ class MasterDataService:
                 self._save_meta()
             return False
 
-        parsed: dict = {}
-        for remote_path, local_name in _SERVER_FILES[server]:
-            if local_name == "current_version.json" and version_data is not None:
-                parsed[local_name] = version_data
-                continue
-            data, _ = await self._fetch_remote_json(repo, remote_path, small=False)
-            if data is None:
-                raise RuntimeError(f"拉取 {repo}/{remote_path} 失败（所有通道）")
-            parsed[local_name] = data
-            await asyncio.sleep(0.3)  # 轻微限速，尊重匿名 API 配额
+        if not force and await asyncio.to_thread(self._try_load_from_shared_cache, server, data_version):
+            return True
 
-        self._store_server(server, parsed, data_version, via="github")
-        return True
+        parsed: dict = {}
+        try:
+            for remote_path, local_name in _SERVER_FILES[server]:
+                if local_name == "current_version.json" and version_data is not None:
+                    parsed[local_name] = version_data
+                    continue
+                data, _ = await self._fetch_remote_json(repo, remote_path, small=False)
+                if data is None:
+                    raise RuntimeError(f"拉取 {repo}/{remote_path} 失败（所有通道）")
+                parsed[local_name] = data
+                await asyncio.sleep(0.3)  # 轻微限速，尊重匿名 API 配额
+
+            await asyncio.to_thread(self._store_server, server, parsed, data_version, "github")
+            return True
+        finally:
+            parsed.clear()
+            del parsed
+            gc.collect()
 
     def _rebuild_from_local(self, server: str) -> bool:
         """用本地缓存的原始 JSON 离线重建派生题库（用于派生规则升级）。"""
         sdir = self._server_dir(server)
         parsed: dict = {}
-        for _, local_name in _SERVER_FILES[server]:
-            f = sdir / local_name
-            if not f.exists():
-                logger.warning(
-                    f"[PJSK歌词猜曲] 本地缺少 {SERVER_LABELS[server]}/{local_name}，跳过离线重建"
-                )
-                return False
-            try:
-                parsed[local_name] = json.loads(f.read_text(encoding="utf-8"))
-            except Exception as e:
-                logger.warning(f"[PJSK歌词猜曲] 本地文件 {local_name} 解析失败: {e}")
-                return False
         try:
+            for _, local_name in _SERVER_FILES[server]:
+                f = sdir / local_name
+                if not f.exists():
+                    logger.warning(
+                        f"[PJSK歌词猜曲] 本地缺少 {SERVER_LABELS[server]}/{local_name}，跳过离线重建"
+                    )
+                    return False
+                try:
+                    parsed[local_name] = json.loads(f.read_text(encoding="utf-8"))
+                except Exception as e:
+                    logger.warning(f"[PJSK歌词猜曲] 本地文件 {local_name} 解析失败: {e}")
+                    return False
             info = self.meta.get("servers", {}).get(server, {})
             self._store_server(
                 server,
                 parsed,
                 str(info.get("data_version") or ""),
                 via="local-rebuild",
+                write_raw=False,
             )
             return True
         except Exception as e:
             logger.warning(f"[PJSK歌词猜曲] {SERVER_LABELS[server]}离线重建失败: {e}")
             return False
+        finally:
+            parsed.clear()
+            del parsed
+            gc.collect()
 
-    def _store_server(self, server: str, parsed: dict, data_version: str, via: str):
-        """落盘原始文件并重建派生题库。"""
+    def _store_server(
+        self,
+        server: str,
+        parsed: dict,
+        data_version: str,
+        via: str,
+        write_raw: bool = True,
+    ):
+        """落盘原始文件并重建派生题库，完成后立即释放原始大对象。"""
         sdir = self._server_dir(server)
         sdir.mkdir(parents=True, exist_ok=True)
-        for name, data in parsed.items():
-            _atomic_write_text(sdir / name, json.dumps(data, ensure_ascii=False))
+        if write_raw:
+            for name, data in parsed.items():
+                _atomic_write_text(sdir / name, json.dumps(data, ensure_ascii=False))
+            shared_dir = self._shared_server_dir(server)
+            if shared_dir is not None:
+                try:
+                    shared_dir.mkdir(parents=True, exist_ok=True)
+                    for name, data in parsed.items():
+                        _atomic_write_text(shared_dir / name, json.dumps(data, ensure_ascii=False))
+                except OSError:
+                    pass
 
         songs = self._build_derived(parsed)
+        parsed.clear()
         if not songs:
             raise RuntimeError(f"{SERVER_LABELS[server]}题库解析结果为空")
 
@@ -367,6 +457,7 @@ class MasterDataService:
             f"[PJSK歌词猜曲] {SERVER_LABELS[server]}题库已更新: "
             f"{len(songs)} 首, 版本 {display_version} (via {via})"
         )
+        gc.collect()
 
     # ---------- 补充数据（别名 / 翻译） ----------
 

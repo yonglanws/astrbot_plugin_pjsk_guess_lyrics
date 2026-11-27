@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import functools
 import inspect
@@ -643,56 +645,80 @@ class ImageGenerator:
     
     def __init__(self, font_path: Optional[Path] = None):
         self.font_path = font_path
-        self.lyrics_jp_font: ImageFont.FreeTypeFont
-        self.lyrics_cn_font: ImageFont.FreeTypeFont
-        self.title_font: ImageFont.FreeTypeFont
-        self.option_font: ImageFont.FreeTypeFont
-        self.small_font: ImageFont.FreeTypeFont
-        self.card_title_font: ImageFont.FreeTypeFont
-        self.card_subtitle_font: ImageFont.FreeTypeFont
-        self.ranking_title_font: ImageFont.FreeTypeFont
-        self.header_font: ImageFont.FreeTypeFont
-        self.body_font: ImageFont.FreeTypeFont
-        self.id_font: ImageFont.FreeTypeFont
-        self.medal_font: ImageFont.FreeTypeFont
-        self._load_fonts()
+        self._font_cache: OrderedDict[tuple[str, int], ImageFont.FreeTypeFont] = OrderedDict()
+        self._font_cache_max = 16
 
-    def _load_fonts(self):
-        """加载字体（排行榜字号与猜卡面排行榜保持一致）"""
-        default_font = ImageFont.load_default()
-
+    def _get_font(self, size: int) -> ImageFont.FreeTypeFont:
+        """按需懒加载并按字号去重字体，避免启动时重复 mmap .ttf。"""
+        key = (str(self.font_path or ""), int(size))
+        cached = self._font_cache.get(key)
+        if cached is not None:
+            self._font_cache.move_to_end(key)
+            return cached
+        font = None
         if self.font_path and self.font_path.exists():
             try:
-                self.lyrics_jp_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.LYRICS_JP)
-                self.lyrics_cn_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.LYRICS_CN)
-                self.title_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.TITLE)
-                self.option_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.OPTION)
-                self.small_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.SMALL)
-                self.card_title_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.CARD_TITLE)
-                self.card_subtitle_font = ImageFont.truetype(str(self.font_path), Config.Image.FontSize.CARD_SUBTITLE)
-                # 排行榜专用字号（与猜卡面排行榜完全一致）
-                self.ranking_title_font = ImageFont.truetype(str(self.font_path), 48)
-                self.header_font = ImageFont.truetype(str(self.font_path), 28)
-                self.body_font = ImageFont.truetype(str(self.font_path), 26)
-                self.id_font = ImageFont.truetype(str(self.font_path), 16)
-                self.medal_font = ImageFont.truetype(str(self.font_path), 36)
-                return
+                font = ImageFont.truetype(str(self.font_path), int(size))
             except (IOError, OSError) as e:
                 logger.error(f"Failed to load fonts: {e}")
+        if font is None:
+            font = ImageFont.load_default()
+        self._font_cache[key] = font
+        self._font_cache.move_to_end(key)
+        while len(self._font_cache) > self._font_cache_max:
+            self._font_cache.popitem(last=False)
+        return font
 
-        self.lyrics_jp_font = default_font
-        self.lyrics_cn_font = default_font
-        self.title_font = default_font
-        self.option_font = default_font
-        self.small_font = default_font
-        self.card_title_font = default_font
-        self.card_subtitle_font = default_font
-        self.ranking_title_font = default_font
-        self.header_font = default_font
-        self.body_font = default_font
-        self.id_font = default_font
-        self.medal_font = default_font
-        logger.warning("Using default font")
+    def clear_fonts(self) -> None:
+        self._font_cache.clear()
+
+    @property
+    def lyrics_jp_font(self):
+        return self._get_font(Config.Image.FontSize.LYRICS_JP)
+
+    @property
+    def lyrics_cn_font(self):
+        return self._get_font(Config.Image.FontSize.LYRICS_CN)
+
+    @property
+    def title_font(self):
+        return self._get_font(Config.Image.FontSize.TITLE)
+
+    @property
+    def option_font(self):
+        return self._get_font(Config.Image.FontSize.OPTION)
+
+    @property
+    def small_font(self):
+        return self._get_font(Config.Image.FontSize.SMALL)
+
+    @property
+    def card_title_font(self):
+        return self._get_font(Config.Image.FontSize.CARD_TITLE)
+
+    @property
+    def card_subtitle_font(self):
+        return self._get_font(Config.Image.FontSize.CARD_SUBTITLE)
+
+    @property
+    def ranking_title_font(self):
+        return self._get_font(48)
+
+    @property
+    def header_font(self):
+        return self._get_font(28)
+
+    @property
+    def body_font(self):
+        return self._get_font(26)
+
+    @property
+    def id_font(self):
+        return self._get_font(16)
+
+    @property
+    def medal_font(self):
+        return self._get_font(36)
     
     def _get_text_width(self, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
         """获取文本宽度（多行文本按最宽一行计算）"""
@@ -1208,6 +1234,10 @@ class DatabaseManager:
         """获取数据库连接的上下文管理器"""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA cache_size=-2048")
             yield conn
         finally:
             conn.close()
@@ -1654,6 +1684,7 @@ class GuessLyricsPlugin(Star):
         self.master_data = MasterDataService(
             self.plugin_data_path,
             update_interval_hours=int(config.get("update_interval_hours", 24)),
+            shared_cache_dir=config.get("shared_masterdata_dir"),
         )
         self.master_data.on_songs_updated = self._on_master_updated
 
@@ -2886,6 +2917,7 @@ class GuessLyricsPlugin(Star):
             await asyncio.gather(*tasks, return_exceptions=True)
         self._background_tasks.clear()
         self.session_locks.clear()
+        self.image_generator.clear_fonts()
 
         try:
             await self.master_data.terminate()
