@@ -352,6 +352,12 @@ class CloudJacketLoader:
             logger.warning(f"Failed to load jacket from cloud for music_id {music_id}: {e}")
             return None
 
+    async def load_jacket_image_async(
+        self, music_id: int, server: str = SERVER_JP
+    ) -> Optional[Image.Image]:
+        """异步卸载到线程池加载云端曲绘，避免直接调用阻塞事件循环。"""
+        return await asyncio.to_thread(self.load_jacket_image, music_id, server)
+
 
 class LocalDataManager:
     """本地数据管理器，从本地文件读取歌曲翻译和别名数据"""
@@ -2548,7 +2554,10 @@ class GuessLyricsPlugin(Star):
                 )
                 if correct_jacket_img:
                     jacket_path = self.output_dir / f"correct_jacket_{time.time_ns()}.png"
-                    correct_jacket_img.save(jacket_path)
+                    try:
+                        await asyncio.to_thread(correct_jacket_img.save, jacket_path)
+                    finally:
+                        correct_jacket_img.close()
                     yield event.image_result(str(jacket_path))
             
             finally:
