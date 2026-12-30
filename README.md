@@ -1,5 +1,20 @@
 # astrbot_plugin_pjsk_guess_lyrics
 
+
+> [!IMPORTANT]
+> **迁移通知**：本插件已停止单独维护，并已与其余 PJSK 娱乐插件（猜歌 / 猜卡面 / 猜曲绘 / 歌词猜曲 / Wordle）合并升级为统一的 **[astrbot_plugin_pjsk_games](https://github.com/yonglanws/astrbot_plugin_pjsk_games)**。
+>
+> 新仓库主要升级：
+> - **统一 JP/SC 题库与缓存**：五款游戏共用一份 MasterData 与曲绘/卡面 LRU 缓存，消除版本撕裂与重复下载
+> - **统一战绩与账号绑定**：单一 `pjsk_games.db` 与中央绑定适配器，完整保留历史分数
+> - **Moesekai 公开歌词源**：歌词猜曲接入 Moesekai 公开歌词源（本地 LRC 自动兜底），页面标注：歌词和翻译来自 Moesekai，歌词翻译：雪莹ちゃん
+> - **统一 HTML + t2i 票据风 UI**：选项图、歌词卡、排行榜、Wordle 棋盘、帮助卡全新升级（失败自动回退 Pillow）
+> - **QQ 官方机器人原生指令按钮**：支持 `1–12` / `1–10` / `输入角色` / `输入歌名` / `退出本局` 及结算、分数、排行快捷按钮
+> - **消除指令冲突**：移除裸全局 `退出` 与重复的 `刷新本地数据` 冲突，保留全部历史指令别名
+>
+> 请前往新仓库获取后续更新：👉 https://github.com/yonglanws/astrbot_plugin_pjsk_games
+
+
 《初音未来 缤纷舞台》（Project SEKAI）**歌词猜曲**娱乐插件。用户根据展示的歌词片段与选项卡片，在限时内猜出正确的歌曲名称。
 
 ## 特性
